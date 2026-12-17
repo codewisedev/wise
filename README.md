@@ -4,6 +4,10 @@ A native Rust workspace for projects, issues, and coding agents on one computer.
 
 Wise stores application data locally and launches installed agents in isolated Git worktrees, in a folder you pick, or in private scratch space. It has no application server, account system, telemetry, or dependency on Multica services. Provider CLIs may use the internet and their existing accounts.
 
+![Overview: issue counts and a timeline of every task](docs/screenshots/overview.png)
+
+![Board: drag issues between Backlog, Ready, Running, Review and Done](docs/screenshots/board.png)
+
 ## Run
 
 Requirements: Rust 1.95 or newer, Git, and a working desktop session. Linux needs X11 or Wayland and system fonts. SQLite is bundled; GTK is not required. A StatusNotifierItem-compatible system tray is used on Linux (GNOME may require an AppIndicator extension).
