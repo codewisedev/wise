@@ -28,28 +28,48 @@ impl Wise {
         if self.snapshot.projects.is_empty() {
             list = list.push(text("None yet.").size(13));
         }
-        for project in &self.snapshot.projects {
+        let last = self.snapshot.projects.len().saturating_sub(1);
+        for (at, project) in self.snapshot.projects.iter().enumerate() {
             let choice = Choice {
                 id: project.id,
                 label: project.name.clone(),
             };
+            let mv = |up: bool| {
+                Message::Execute(Command::MoveProject {
+                    project_id: project.id,
+                    up,
+                })
+            };
+            let arrow = |label: &'static str, on: Option<Message>| {
+                button(text(label).size(12))
+                    .on_press_maybe(on)
+                    .padding([4, 8])
+                    .style(outline)
+            };
+            let entry = button(
+                row![
+                    text("●").size(11).color(self.project_color(project.id)),
+                    text(&project.name)
+                ]
+                .spacing(8)
+                .align_y(iced::Center),
+            )
+            .on_press(Message::Project(choice))
+            .width(Fill)
+            .padding([6, 10])
+            .style(if Some(project.id) == self.project {
+                nav_active
+            } else {
+                button::text
+            });
             list = list.push(
-                button(
-                    row![
-                        text("●").size(11).color(self.project_color(project.id)),
-                        text(&project.name)
-                    ]
-                    .spacing(8)
-                    .align_y(iced::Center),
-                )
-                .on_press(Message::Project(choice))
-                .width(Fill)
-                .padding([6, 10])
-                .style(if Some(project.id) == self.project {
-                    nav_active
-                } else {
-                    button::text
-                }),
+                row![
+                    entry,
+                    arrow("↑", (at > 0).then(|| mv(true))),
+                    arrow("↓", (at < last).then(|| mv(false))),
+                ]
+                .spacing(4)
+                .align_y(iced::Center),
             );
         }
         let create = button("New project")

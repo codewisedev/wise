@@ -6,6 +6,7 @@ pub mod git;
 pub mod hosting;
 pub mod manage;
 pub mod place;
+pub mod prefs;
 pub mod provider;
 pub mod sync;
 pub mod terminal;

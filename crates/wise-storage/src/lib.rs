@@ -125,9 +125,22 @@ impl Store {
             .map_err(db_error)?;
         Ok(())
     }
+    /// Projects in the user's order; those never arranged keep creation order after the others.
+    fn ordered_projects(&self, settings: &Settings) -> Result<Vec<Project>> {
+        let mut projects = self.list::<Project>("project")?;
+        projects.sort_by_key(|p| {
+            settings
+                .project_order
+                .iter()
+                .position(|id| *id == p.id)
+                .unwrap_or(usize::MAX)
+        });
+        Ok(projects)
+    }
     pub fn snapshot(&self) -> Result<Snapshot> {
+        let settings: Settings = self.get("settings", Uuid::nil()).unwrap_or_default();
         Ok(Snapshot {
-            projects: self.list("project")?,
+            projects: self.ordered_projects(&settings)?,
             issues: self.list("issue")?,
             agents: self.list("agent")?,
             runs: self.list("run")?,
@@ -136,7 +149,7 @@ impl Store {
             schedules: self.list("schedule")?,
             notices: self.list("notice")?,
             attachments: self.list("attachment")?,
-            settings: self.get("settings", Uuid::nil()).unwrap_or_default(),
+            settings,
             permissions: self.list("permission")?,
             workflows: self.list("workflow")?,
             workflow_runs: self.list("workflow_run")?,
@@ -424,6 +437,24 @@ impl Store {
                 };
                 self.put("project", project.id, &project)?;
             }
+            Command::MoveProject { project_id, up } => {
+                let mut settings: Settings = self.get("settings", Uuid::nil()).unwrap_or_default();
+                let mut ids: Vec<Uuid> = self
+                    .ordered_projects(&settings)?
+                    .into_iter()
+                    .map(|p| p.id)
+                    .collect();
+                let at = ids
+                    .iter()
+                    .position(|id| *id == project_id)
+                    .ok_or_else(|| Error("Project not found".into()))?;
+                let to = if up { at.checked_sub(1) } else { Some(at + 1) };
+                if let Some(to) = to.filter(|t| *t < ids.len()) {
+                    ids.swap(at, to);
+                }
+                settings.project_order = ids;
+                self.put("settings", Uuid::nil(), &settings)?;
+            }
             Command::SetProjectColor { project_id, color } => {
                 let mut project: Project = self.get("project", project_id)?;
                 project.color = valid_color(&color)?;
@@ -523,11 +554,14 @@ impl Store {
                 if board.scope.chars().any(char::is_control) || board.scope.len() > 200 {
                     return Err(Error("The workspace or board id looks invalid".into()));
                 }
-                // One connection per board kind; keep the history of the one being replaced.
+                // One connection per board kind and project, so each project can follow its own
+                // board; keep the history of the one being replaced.
                 if let Some(old) = self
                     .list::<BoardConnection>("board")?
                     .into_iter()
-                    .find(|b| b.kind == board.kind && b.id != board.id)
+                    .find(|b| {
+                        b.kind == board.kind && b.project_id == board.project_id && b.id != board.id
+                    })
                 {
                     self.remove("board", old.id)?;
                 }
@@ -1447,8 +1481,31 @@ mod transaction_tests {
         assert_eq!(
             store.snapshot().unwrap().boards.len(),
             1,
-            "one connection per kind"
+            "one connection per kind and project"
         );
+        store
+            .apply(Command::CreateProject {
+                name: "Second".into(),
+                description: String::new(),
+                color: String::new(),
+            })
+            .unwrap();
+        let second = store.snapshot().unwrap().projects[1].id;
+        let mut split = other.clone();
+        split.id = Uuid::new_v4();
+        split.project_id = second;
+        split.scope = "other-board".into();
+        store.apply(Command::SaveBoard(split)).unwrap();
+        assert_eq!(
+            store.snapshot().unwrap().boards.len(),
+            2,
+            "another project may follow its own board of the same kind"
+        );
+        let first_id = store.snapshot().unwrap().boards[0].id;
+        store
+            .apply(Command::RemoveBoard(store.snapshot().unwrap().boards[1].id))
+            .unwrap();
+        assert_eq!(store.snapshot().unwrap().boards[0].id, first_id);
         let id = store.snapshot().unwrap().boards[0].id;
         store.apply(Command::RemoveBoard(id)).unwrap();
         assert!(
@@ -1491,6 +1548,72 @@ mod transaction_tests {
         settings.labels = vec![" ops ".into(), "design".into()];
         s.apply(Command::SaveSettings(settings)).unwrap();
         assert_eq!(s.snapshot().unwrap().settings.labels, ["ops", "design"]);
+    }
+
+    #[test]
+    fn projects_move_one_place_and_a_new_project_goes_last() {
+        let (_t, store, first, _) = board_store();
+        for name in ["B", "C"] {
+            store
+                .apply(Command::CreateProject {
+                    name: name.into(),
+                    description: String::new(),
+                    color: String::new(),
+                })
+                .unwrap();
+        }
+        let names = |s: &Store| -> Vec<String> {
+            s.snapshot()
+                .unwrap()
+                .projects
+                .into_iter()
+                .map(|p| p.name)
+                .collect()
+        };
+        let c = store.snapshot().unwrap().projects[2].id;
+        store
+            .apply(Command::MoveProject {
+                project_id: c,
+                up: true,
+            })
+            .unwrap();
+        assert_eq!(names(&store)[1], "C");
+        // Already first or last: nothing moves, nothing fails.
+        store
+            .apply(Command::MoveProject {
+                project_id: c,
+                up: false,
+            })
+            .unwrap();
+        store
+            .apply(Command::MoveProject {
+                project_id: first,
+                up: true,
+            })
+            .unwrap();
+        store
+            .apply(Command::MoveProject {
+                project_id: first,
+                up: true,
+            })
+            .unwrap();
+        assert_eq!(names(&store)[0], "Marketing");
+        store
+            .apply(Command::CreateProject {
+                name: "D".into(),
+                description: String::new(),
+                color: String::new(),
+            })
+            .unwrap();
+        assert_eq!(names(&store).last().unwrap(), "D");
+        assert!(
+            store
+                .apply(Command::MoveProject {
+                    project_id: Uuid::new_v4(),
+                    up: true
+                })
+                .is_err()
+        );
     }
 
     fn subtask(id: &str, parent: &str) -> RemoteTask {

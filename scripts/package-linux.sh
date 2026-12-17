@@ -2,7 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build --locked --profile dist -p wise-desktop
-bundle="dist/wise-0.1.0-linux-$(uname -m)"
+version=$(sed -n "s/^version = \"\(.*\)\"/\1/p" Cargo.toml | head -1)
+bundle="dist/wise-${version}-linux-$(uname -m)"
 if [[ -e "$bundle" ]]; then
   echo "Bundle already exists: $bundle. Choose a new output directory or remove the previous generated bundle." >&2
   exit 1

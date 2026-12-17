@@ -477,6 +477,9 @@ pub struct Settings {
     /// The labels a task can carry, defined in Settings → Board.
     #[serde(default)]
     pub labels: Vec<String>,
+    /// Projects in the order the user arranged them; projects not listed follow in creation order.
+    #[serde(default)]
+    pub project_order: Vec<Uuid>,
 }
 /// Trims and checks label names: not empty, at most 32 characters, no commas or control
 /// characters, no duplicates (ignoring case), at most 100 in all.
@@ -510,6 +513,7 @@ impl Default for Settings {
             max_parallel_runs: 2,
             project_filter: None,
             labels: vec![],
+            project_order: vec![],
         }
     }
 }
@@ -555,6 +559,11 @@ pub enum Command {
     SetProjectColor {
         project_id: Uuid,
         color: String,
+    },
+    /// Moves a project one place up or down in the list.
+    MoveProject {
+        project_id: Uuid,
+        up: bool,
     },
     SetRepository {
         project_id: Uuid,

@@ -5,6 +5,6 @@ use wise_runtime::connect::{SERVICES, test};
 async fn main() {
     let root = std::env::temp_dir().join("wise-check-services");
     for provider in SERVICES {
-        println!("{:?}", test(&root, provider).await);
+        println!("{:?}", test(&root, provider, None).await);
     }
 }

@@ -22,6 +22,14 @@ impl Wise {
         };
         tone(label.into(), level).size(12).into()
     }
+    /// What a service's path field shows: the unsaved text, else the saved path.
+    fn path_text(&self, key: &str) -> &str {
+        self.path_drafts
+            .get(key)
+            .map(String::as_str)
+            .or_else(|| self.prefs.path(key))
+            .unwrap_or_default()
+    }
     pub(crate) fn services_view(&self) -> Element<'_, Message> {
         let mut page = column![
             text("Services").size(22),
@@ -46,7 +54,9 @@ impl Wise {
                 String::new(),
                 self.testing == Some(provider),
                 self.testing.is_none(),
-                Message::TestService(provider),
+                Some(Message::TestService(provider)),
+                provider.executable(),
+                self.path_text(provider.executable()),
             ));
         }
         page = page
@@ -65,9 +75,35 @@ impl Wise {
                 format!("To sign in, run `{}` in a terminal.", host.login_hint()),
                 self.testing_host == Some(host),
                 self.testing_host.is_none(),
-                Message::TestHost(host),
+                Some(Message::TestHost(host)),
+                host.executable(),
+                self.path_text(host.executable()),
             ));
         }
+        page = page
+            .push(text("Editors").size(12).font(BOLD).style(muted_text))
+            .push(
+                text("Wise only looks for these; there is no connection to test.")
+                    .size(12)
+                    .style(muted_text),
+            );
+        static FOUND: Connection = Connection::Detected;
+        static MISSING: Connection = Connection::NotInstalled;
+        let antigravity = self
+            .antigravity
+            .as_ref()
+            .map(|a| (if a.path.is_some() { &FOUND } else { &MISSING }, a));
+        page = page.push(service_card(
+            "Antigravity".into(),
+            connect::ANTIGRAVITY[0],
+            antigravity.map(|(c, a)| (c, a.path.as_deref(), a.version.as_str())),
+            String::new(),
+            false,
+            false,
+            None,
+            "antigravity",
+            self.path_text("antigravity"),
+        ));
         page = page.push(self.boards_services());
         scrollable(page.padding(iced::Padding {
             right: 16.0,
@@ -77,20 +113,28 @@ impl Wise {
         .into()
     }
     pub(crate) fn agents_view(&self) -> Element<'_, Message> {
-        let mut list = column![button("+ New agent").on_press(Message::NewAgent).padding([8, 16]).style(primary)].spacing(12);
-        for agent in &self.snapshot.agents {
-            list = list.push(
-                button(text(format!("{}\n{}", agent.name, agent.provider)))
-                    .on_press(Message::SelectAgent(agent.id))
-                    .width(Fill)
-                    .style(outline),
-            );
-        }
+        let agents = self.agents();
+        let selected = agents.iter().find(|c| Some(c.id) == self.agent).cloned();
+        let top = row![
+            button("+ New agent")
+                .on_press(Message::NewAgent)
+                .padding([8, 16])
+                .style(primary),
+            pick_list(agents, selected, |c| Message::SelectAgent(c.id))
+                .placeholder("Edit a saved agent")
+                .padding([8, 14])
+                .style(picker_style)
+                .menu_style(picker_menu),
+        ]
+        .spacing(12);
         let capability = self.provider.capabilities();
         let mut editor = column![
             text("Agent configuration").size(22),
             self.field("Agent name", &self.form.name, "name"),
-            pick_list(connect::SERVICES, Some(self.provider), Message::Provider).padding([8, 14]).style(picker_style).menu_style(picker_menu),
+            pick_list(connect::SERVICES, Some(self.provider), Message::Provider)
+                .padding([8, 14])
+                .style(picker_style)
+                .menu_style(picker_menu),
             self.service_line(self.provider),
             self.field(
                 "Executable name or absolute path",
@@ -136,16 +180,16 @@ impl Wise {
             .style(group_box),
         );
         editor=editor.push(button("Save agent").on_press(Message::SaveAgent).padding([8, 16]).style(primary)).push(text("Authenticate providers with their own CLI. Wise does not store provider credentials.").size(12));
-        row![
-            scrollable(list).width(240),
+        column![
+            top,
             scrollable(editor.padding(iced::Padding {
                 right: 16.0,
                 ..Default::default()
             }))
             .width(Fill)
+            .height(Fill)
         ]
-        .spacing(24)
-        .height(Fill)
+        .spacing(16)
         .into()
     }
 }

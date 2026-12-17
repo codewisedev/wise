@@ -30,23 +30,116 @@ pub struct ServiceStatus {
     pub connection: Connection,
 }
 
-pub fn find_in_path(name: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join(name))
-        .find(|p| {
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+/// Folders where CLIs usually live. A desktop launcher starts Wise without the shell's PATH, so
+/// `~/.local/bin` and Node version managers would otherwise be invisible.
+fn extra_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for sub in [
+            ".local/bin",
+            ".cargo/bin",
+            ".npm-global/bin",
+            ".bun/bin",
+            ".volta/bin",
+        ] {
+            dirs.push(home.join(sub));
+        }
+        let versions = home.join(".nvm/versions/node");
+        if let Ok(entries) = std::fs::read_dir(versions) {
+            dirs.extend(entries.flatten().map(|e| e.path().join("bin")));
+        }
+    }
+    for dir in ["/usr/local/bin", "/opt/homebrew/bin", "/snap/bin"] {
+        dirs.push(PathBuf::from(dir));
+    }
+    dirs
 }
 
-pub async fn detect(provider: Provider) -> ServiceStatus {
-    detect_executable(provider, provider.executable()).await
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// A name is searched on PATH and the usual install folders; anything with a `/` is used as given.
+pub fn find_in_path(name: &str) -> Option<PathBuf> {
+    if name.contains('/') {
+        return Some(PathBuf::from(name)).filter(|p| is_executable(p));
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain(extra_dirs())
+        .map(|dir| dir.join(name))
+        .find(|p| is_executable(p))
+}
+
+/// The command to look for: the user's own path for it when set (a folder means `<folder>/<name>`),
+/// otherwise the usual name.
+pub fn executable_for(name: &str, custom: Option<&str>) -> String {
+    match custom.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) if Path::new(c).is_dir() => Path::new(c).join(name).display().to_string(),
+        Some(c) => c.to_owned(),
+        None => name.to_owned(),
+    }
+}
+
+pub async fn detect(provider: Provider, custom: Option<&str>) -> ServiceStatus {
+    detect_executable(provider, &executable_for(provider.executable(), custom)).await
 }
 
 /// Starts the real CLI with a one-word prompt, so it spends a token or two of the user's account.
-pub async fn test(root: &Path, provider: Provider) -> ServiceStatus {
-    test_executable(root, provider, provider.executable()).await
+pub async fn test(root: &Path, provider: Provider, custom: Option<&str>) -> ServiceStatus {
+    test_executable(
+        root,
+        provider,
+        &executable_for(provider.executable(), custom),
+    )
+    .await
+}
+
+/// A tool Wise only needs to find, such as an editor: it has no connection to test.
+#[derive(Debug, Clone)]
+pub struct ToolStatus {
+    pub path: Option<PathBuf>,
+    pub version: String,
+}
+
+/// Antigravity ships its command as `agy` (and `antigravity` in older installs).
+pub const ANTIGRAVITY: [&str; 2] = ["agy", "antigravity"];
+
+pub async fn detect_tool(names: &[&str], custom: Option<&str>) -> ToolStatus {
+    let candidates: Vec<String> = match custom.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(_) => vec![executable_for(names[0], custom)],
+        None => names.iter().map(|n| (*n).to_owned()).collect(),
+    };
+    let Some(path) = candidates.iter().find_map(|c| find_in_path(c)) else {
+        return ToolStatus {
+            path: None,
+            version: String::new(),
+        };
+    };
+    let version = version_of(&path).await;
+    ToolStatus {
+        path: Some(path),
+        version,
+    }
+}
+
+pub(crate) async fn version_of(path: &Path) -> String {
+    tokio::time::timeout(
+        VERSION_TIMEOUT,
+        tokio::process::Command::new(path)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()
+    .and_then(|result| result.ok())
+    .and_then(|o| String::from_utf8(o.stdout).ok())
+    .and_then(|s| s.lines().next().map(|l| l.trim().to_owned()))
+    .unwrap_or_default()
 }
 
 async fn detect_executable(provider: Provider, executable: &str) -> ServiceStatus {
@@ -58,20 +151,7 @@ async fn detect_executable(provider: Provider, executable: &str) -> ServiceStatu
             connection: Connection::NotInstalled,
         };
     };
-    let version = tokio::time::timeout(
-        VERSION_TIMEOUT,
-        tokio::process::Command::new(&path)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()
-    .and_then(|result| result.ok())
-    .and_then(|o| String::from_utf8(o.stdout).ok())
-    .and_then(|s| s.lines().next().map(|l| l.trim().to_owned()))
-    .unwrap_or_default();
+    let version = version_of(&path).await;
     ServiceStatus {
         provider,
         path: Some(path),
@@ -200,6 +280,33 @@ mod tests {
             }
         }
         path
+    }
+
+    #[test]
+    fn a_custom_path_replaces_the_name_and_a_folder_gets_the_name_added() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().display().to_string();
+        assert_eq!(executable_for("claude", None), "claude");
+        assert_eq!(executable_for("claude", Some("  ")), "claude");
+        assert_eq!(
+            executable_for("claude", Some("/x/my-claude")),
+            "/x/my-claude"
+        );
+        assert_eq!(
+            executable_for("claude", Some(&dir)),
+            format!("{dir}/claude")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cli_outside_path_is_found_through_the_users_own_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = script(tmp.path(), "agy", r#"echo "agy 9.9""#);
+        let found = detect_tool(&ANTIGRAVITY, Some(tmp.path().to_str().unwrap())).await;
+        assert_eq!(found.path.as_deref(), Some(cli.as_path()));
+        assert_eq!(found.version, "agy 9.9");
+        let missing = detect_tool(&["wise-no-such-tool-xyz"], None).await;
+        assert!(missing.path.is_none());
     }
 
     #[tokio::test]

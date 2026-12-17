@@ -1,11 +1,11 @@
 //! ClickUp and Trello task sync: credentials live in Settings → Services (kept in the system
 //! keychain by `wise_runtime::sync`), the project, schedule and "Sync now" live on the Auto → Board
 //! sync page. Sync is one way and never writes to the boards.
-use crate::ui::components::{input_style, primary};
 use super::{
     BOLD, Choice, Message, Page, Tone, Wise, card, muted_text, outline, picker_menu, picker_style,
     tone,
 };
+use crate::ui::components::{group_box, input_style, primary};
 use iced::{
     Element,
     Length::Fill,
@@ -14,7 +14,10 @@ use iced::{
 };
 use uuid::Uuid;
 use wise_domain::{BoardConnection, BoardKind, Command, SyncCounts};
-use wise_runtime::sync::{self, Account};
+use wise_runtime::{
+    prefs::{SavedState, ServicePrefs},
+    sync::{self, Account},
+};
 
 const DEFAULT_TIME: &str = "09:00";
 
@@ -25,6 +28,9 @@ pub enum Msg {
     Connected(BoardKind, Result<Account, String>),
     Disconnect(BoardKind),
     Disconnected(BoardKind, Result<(), String>),
+    /// Stop syncing the chosen project from this board; the credentials stay.
+    RemoveConnection(BoardKind),
+    OpenUrl(String),
     /// The stored credentials were re-checked (page open).
     Checked(BoardKind, Result<Account, String>),
     Project(BoardKind, Choice),
@@ -51,6 +57,8 @@ impl std::fmt::Display for Scope {
 pub struct Side {
     account: Option<Result<Account, String>>,
     checking: bool,
+    /// The credentials were verified against the service during this run.
+    checked: bool,
     connecting: bool,
     syncing: bool,
     key: String,
@@ -65,6 +73,31 @@ pub struct Side {
 #[derive(Default)]
 pub struct State {
     sides: [Side; 2],
+}
+
+/// Key of a board's saved connection result in `ServicePrefs`.
+fn pref_key(kind: BoardKind) -> &'static str {
+    match kind {
+        BoardKind::ClickUp => "clickup",
+        BoardKind::Trello => "trello",
+    }
+}
+
+impl State {
+    /// Starts from what the last run remembered, so a connected board does not flash "Not
+    /// connected" while its credentials are re-checked.
+    pub fn remembered(prefs: &ServicePrefs) -> Self {
+        let mut state = Self::default();
+        for kind in BoardKind::ALL {
+            if let Some(saved) = prefs.state(pref_key(kind)).filter(|s| s.ok) {
+                state.sides[index(kind)].account = Some(Ok(Account {
+                    name: saved.account.clone(),
+                    choices: saved.choices.clone(),
+                }));
+            }
+        }
+        state
+    }
 }
 
 fn index(kind: BoardKind) -> usize {
@@ -108,8 +141,56 @@ impl Wise {
     fn side_mut(&mut self, kind: BoardKind) -> &mut Side {
         &mut self.boards.sides[index(kind)]
     }
+    /// The connection of the project chosen in `kind`'s form, if one is saved.
     fn saved_board(&self, kind: BoardKind) -> Option<&BoardConnection> {
-        self.snapshot.boards.iter().find(|b| b.kind == kind)
+        let project = self.side(kind).project?;
+        self.snapshot
+            .boards
+            .iter()
+            .find(|b| b.kind == kind && b.project_id == project)
+    }
+
+    /// Fills the form from the connection saved for `project`, or with the defaults.
+    fn load_draft(&mut self, kind: BoardKind, project: Option<Uuid>) {
+        let saved = self
+            .snapshot
+            .boards
+            .iter()
+            .find(|b| b.kind == kind && Some(b.project_id) == project)
+            .cloned();
+        let side = self.side_mut(kind);
+        side.project = project;
+        match saved {
+            Some(b) => {
+                side.scope = b.scope;
+                side.daily = b.daily_minutes.map(format_time).unwrap_or_default();
+                side.enabled = b.enabled;
+            }
+            None => {
+                side.scope = String::new();
+                side.daily = DEFAULT_TIME.into();
+                side.enabled = true;
+            }
+        }
+    }
+
+    /// Remembers (or forgets) a board's last connection result for the next start.
+    fn remember_board(&mut self, kind: BoardKind, account: Option<&Account>) {
+        match account {
+            Some(a) => self.prefs.remember(
+                pref_key(kind),
+                SavedState {
+                    ok: true,
+                    account: a.name.clone(),
+                    choices: a.choices.clone(),
+                    ..Default::default()
+                },
+            ),
+            None => self.prefs.forget(pref_key(kind)),
+        }
+        if let Err(e) = self.prefs.save(self.engine.root()) {
+            self.error = e;
+        }
     }
 
     /// Called when a page that shows boards opens: fills the draft from what is saved and
@@ -118,26 +199,19 @@ impl Wise {
         let mut tasks = vec![];
         for kind in BoardKind::ALL {
             if !self.side(kind).loaded {
-                let saved = self.saved_board(kind).cloned();
-                let first = self.snapshot.projects.first().map(|p| p.id);
-                let side = self.side_mut(kind);
-                match saved {
-                    Some(b) => {
-                        side.project = Some(b.project_id);
-                        side.scope = b.scope;
-                        side.daily = b.daily_minutes.map(format_time).unwrap_or_default();
-                        side.enabled = b.enabled;
-                    }
-                    None => {
-                        side.project = first;
-                        side.daily = DEFAULT_TIME.into();
-                        side.enabled = true;
-                    }
-                }
-                side.loaded = true;
+                // Open on a project that already has a connection, else the first project.
+                let project = self
+                    .snapshot
+                    .boards
+                    .iter()
+                    .find(|b| b.kind == kind)
+                    .map(|b| b.project_id)
+                    .or_else(|| self.snapshot.projects.first().map(|p| p.id));
+                self.load_draft(kind, project);
+                self.side_mut(kind).loaded = true;
             }
             let side = self.side_mut(kind);
-            if side.account.is_none() && !side.checking {
+            if !side.checking && !side.checked {
                 side.checking = true;
                 tasks.push(Task::perform(sync::stored_account(kind), move |r| {
                     Message::Boards(Msg::Checked(kind, r))
@@ -175,14 +249,29 @@ impl Wise {
                     // The secret now lives in the keychain only.
                     side.key.clear();
                     side.token.clear();
+                    side.checked = true;
                 }
+                let account = result.as_ref().ok().cloned();
                 side.account = Some(result);
+                if account.is_some() {
+                    self.remember_board(kind, account.as_ref());
+                }
             }
             Msg::Checked(kind, result) => {
                 let side = self.side_mut(kind);
                 side.checking = false;
+                side.checked = true;
                 // "Not connected yet" is the normal first state, not an error to show.
+                let account = result.as_ref().ok().cloned();
+                let not_connected = result
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("Not connected yet"));
                 side.account = Some(result);
+                if account.is_some() {
+                    self.remember_board(kind, account.as_ref());
+                } else if not_connected {
+                    self.remember_board(kind, None);
+                }
             }
             Msg::Disconnect(kind) => {
                 return Task::perform(sync::disconnect(kind), move |r| {
@@ -193,14 +282,43 @@ impl Wise {
                 Ok(()) => {
                     self.side_mut(kind).account =
                         Some(Err("Not connected yet: enter your credentials first".into()));
-                    // Without its token the daily sync could only fail every morning.
-                    if let Some(id) = self.saved_board(kind).map(|b| b.id) {
-                        return self.apply(Command::RemoveBoard(id));
+                    self.remember_board(kind, None);
+                    // Without its token the daily sync could only fail every morning, for every
+                    // project that follows this board.
+                    let ids: Vec<Uuid> = self
+                        .snapshot
+                        .boards
+                        .iter()
+                        .filter(|b| b.kind == kind)
+                        .map(|b| b.id)
+                        .collect();
+                    if ids.is_empty() || self.busy {
+                        return Task::none();
                     }
+                    self.busy = true;
+                    let engine = self.engine.clone();
+                    return Task::perform(
+                        async move {
+                            for id in ids {
+                                engine
+                                    .execute(Command::RemoveBoard(id))
+                                    .await
+                                    .map_err(|e| e.0)?;
+                            }
+                            Ok(())
+                        },
+                        Message::Applied,
+                    );
                 }
                 Err(e) => self.error = e,
             },
-            Msg::Project(kind, choice) => self.side_mut(kind).project = Some(choice.id),
+            Msg::Project(kind, choice) => self.load_draft(kind, Some(choice.id)),
+            Msg::RemoveConnection(kind) => {
+                if let Some(id) = self.saved_board(kind).map(|b| b.id) {
+                    return self.apply(Command::RemoveBoard(id));
+                }
+            }
+            Msg::OpenUrl(url) => open_url(&url),
             Msg::Scope(kind, scope) => self.side_mut(kind).scope = scope.id,
             Msg::Enabled(kind, on) => self.side_mut(kind).enabled = on,
             Msg::Save(kind) => {
@@ -269,7 +387,7 @@ impl Wise {
             return ("Connecting…".into(), Tone::Neutral);
         }
         match &side.account {
-            _ if side.checking => ("Checking…".into(), Tone::Neutral),
+            None if side.checking => ("Checking…".into(), Tone::Neutral),
             Some(Ok(account)) => (format!("Connected as {}", account.name), Tone::Good),
             Some(Err(e)) if e.starts_with("Not connected yet") => {
                 ("Not connected".into(), Tone::Neutral)
@@ -296,66 +414,65 @@ impl Wise {
             let side = self.side(kind);
             let (label, level) = self.board_status(kind);
             let connected = self.is_connected(kind);
-            let mut body = column![
-                row![
-                    tone("●".into(), level).size(13),
-                    text(kind.label()).size(17).font(BOLD),
-                    tone(label, level).size(13)
-                ]
-                .spacing(8)
-                .align_y(iced::Center)
+            let mut head = row![
+                tone("●".into(), level).size(13),
+                text(kind.label()).size(17).font(BOLD),
+                tone(label, level).size(13),
+                iced::widget::Space::new().width(Fill),
             ]
-            .spacing(8);
-            let input = |placeholder: &'static str, value: &str, key: &'static str| {
-                text_input(placeholder, value)
-                    .secure(true)
-                    .on_input(move |s| Message::Boards(Msg::Field(kind, key, s)))
-                    .padding(10).style(input_style)
-            };
-            if !connected {
-                body = match kind {
-                    BoardKind::ClickUp => body
-                        .push(
-                            text("Create a personal API token in ClickUp (Settings → Apps). It can do everything you can, so keep it private.")
-                                .size(12)
-                                .style(muted_text),
-                        )
-                        .push(input("Personal API token (pk_…)", &side.token, "token")),
-                    BoardKind::Trello => body
-                        .push(
-                            text("Make an API key (trello.com/apps/admin → your Power-Up → Trello Auth). Then open https://trello.com/1/authorize?expiration=never&scope=read&response_type=token&key=YOUR_KEY and press Allow: that token can only read.")
-                                .size(12)
-                                .style(muted_text),
-                        )
-                        .push(input("API key", &side.key, "key"))
-                        .push(input("Token", &side.token, "token")),
-                };
-            }
-            let action = if connected {
-                button("Disconnect")
-                    .on_press(Message::Boards(Msg::Disconnect(kind)))
-                    .style(outline)
+            .spacing(8)
+            .align_y(iced::Center);
+            let mut body = column![].spacing(10);
+            if connected {
+                head = head.push(
+                    button("Disconnect")
+                        .on_press(Message::Boards(Msg::Disconnect(kind)))
+                        .style(outline),
+                );
             } else {
-                let ready = !side.token.trim().is_empty()
-                    && (kind == BoardKind::ClickUp || !side.key.trim().is_empty());
-                button(if side.connecting {
+                body = body.push(guide(kind, &side.key));
+                let input = |placeholder: &'static str, value: &str, key: &'static str| {
+                    text_input(placeholder, value)
+                        .secure(true)
+                        .on_input(move |s| Message::Boards(Msg::Field(kind, key, s)))
+                        .on_submit_maybe(
+                            ready(kind, side).then_some(Message::Boards(Msg::Connect(kind))),
+                        )
+                        .padding(10)
+                        .style(input_style)
+                };
+                let connect = button(if side.connecting {
                     "Connecting…"
                 } else {
                     "Connect"
                 })
                 .on_press_maybe(
-                    (ready && !side.connecting).then_some(Message::Boards(Msg::Connect(kind))),
-                ).padding([8, 16]).style(primary)
-            };
-            out = out.push(
-                container(
-                    row![body.width(Fill), action]
-                        .spacing(16)
-                        .align_y(iced::Center),
+                    (ready(kind, side) && !side.connecting)
+                        .then_some(Message::Boards(Msg::Connect(kind))),
                 )
-                .padding(16)
-                .width(Fill)
-                .style(card),
+                .padding([9, 18])
+                .style(primary);
+                body = match kind {
+                    // One field and its button share a line.
+                    BoardKind::ClickUp => body.push(
+                        row![
+                            input("Personal API token (pk_…)", &side.token, "token").width(Fill),
+                            connect
+                        ]
+                        .spacing(10)
+                        .align_y(iced::Center),
+                    ),
+                    BoardKind::Trello => body
+                        .push(input("API key", &side.key, "key"))
+                        .push(input("Token", &side.token, "token"))
+                        .push(connect),
+                };
+            }
+            out = out.push(
+                container(column![head, body].spacing(12))
+                    .padding(16)
+                    .width(Fill)
+                    .style(card),
             );
         }
         out.into()
@@ -460,7 +577,8 @@ impl Wise {
                     .on_input(move |s| Message::Boards(Msg::Field(kind, "daily", s)))
                     .padding(8)
                     .width(220)
-                    .style(input_style).into(),
+                    .style(input_style)
+                    .into(),
             ))
             .push(labelled(
                 "Daily sync",
@@ -470,7 +588,10 @@ impl Wise {
             ));
         let saved = self.saved_board(kind);
         let mut actions = row![
-            button("Save").on_press(Message::Boards(Msg::Save(kind))).padding([8, 16]).style(primary),
+            button("Save")
+                .on_press(Message::Boards(Msg::Save(kind)))
+                .padding([8, 16])
+                .style(primary),
             button(if side.syncing {
                 "Syncing…"
             } else {
@@ -482,6 +603,13 @@ impl Wise {
             .style(outline),
         ]
         .spacing(10);
+        if saved.is_some() {
+            actions = actions.push(
+                button("Stop syncing this project")
+                    .on_press(Message::Boards(Msg::RemoveConnection(kind)))
+                    .style(outline),
+            );
+        }
         if saved.is_none() {
             actions = actions.push(
                 text("Save first to enable Sync now.")
@@ -515,8 +643,130 @@ impl Wise {
                 );
             }
         }
+        // Every project that follows this board, so several can each use their own.
+        let following: Vec<&BoardConnection> = self
+            .snapshot
+            .boards
+            .iter()
+            .filter(|b| b.kind == kind)
+            .collect();
+        if !following.is_empty() {
+            let mut list =
+                column![text("Projects following this board").size(13).font(BOLD)].spacing(4);
+            for b in following {
+                let project = self
+                    .snapshot
+                    .projects
+                    .iter()
+                    .find(|p| p.id == b.project_id)
+                    .map_or("Unknown project", |p| p.name.as_str());
+                let target = if b.scope.is_empty() {
+                    "all"
+                } else {
+                    side_choice_name(&side.account, &b.scope)
+                };
+                let choice = Choice {
+                    id: b.project_id,
+                    label: project.to_owned(),
+                };
+                list = list.push(
+                    button(text(format!("{project}  ←  {target}")).size(12))
+                        .on_press(Message::Boards(Msg::Project(kind, choice)))
+                        .padding([4, 8])
+                        .style(button::text),
+                );
+            }
+            body = body.push(list);
+        }
         container(body).padding(16).width(Fill).style(card).into()
     }
+}
+
+/// The name of a workspace or board id, falling back to the id itself.
+fn side_choice_name<'a>(account: &'a Option<Result<Account, String>>, id: &'a str) -> &'a str {
+    account
+        .as_ref()
+        .and_then(|a| a.as_ref().ok())
+        .and_then(|a| a.choices.iter().find(|(i, _)| i == id))
+        .map_or(id, |(_, name)| name.as_str())
+}
+
+/// Both fields a board needs are filled in.
+fn ready(kind: BoardKind, side: &Side) -> bool {
+    !side.token.trim().is_empty() && (kind == BoardKind::ClickUp || !side.key.trim().is_empty())
+}
+
+/// Opens an https page in the user's browser; anything else is ignored.
+fn open_url(url: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    let mut command = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else if cfg!(target_os = "windows") {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", ""]);
+        c
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    let _ = command.arg(url).spawn();
+}
+
+/// Numbered steps for getting the credentials, with a button for each page to visit.
+fn guide<'a>(kind: BoardKind, key: &str) -> Element<'a, Message> {
+    let step = |n: u8, what: &'static str| {
+        row![
+            text(format!("{n}.")).size(12).width(18),
+            text(what).size(12).style(muted_text)
+        ]
+        .spacing(4)
+    };
+    let open = |label: &'static str, url: String| {
+        button(label)
+            .on_press(Message::Boards(Msg::OpenUrl(url)))
+            .padding([4, 10])
+            .style(outline)
+    };
+    let mut steps = column![text("How to connect").size(13).font(BOLD)].spacing(6);
+    match kind {
+        BoardKind::ClickUp => {
+            steps = steps
+                .push(step(1, "Open ClickUp, click your avatar, then Settings → Apps."))
+                .push(open("Open ClickUp Apps", "https://app.clickup.com/settings/apps".into()))
+                .push(step(2, "Under API Token press Generate (or Regenerate) and copy the token that starts with pk_."))
+                .push(step(3, "Paste it below and press Connect. It can do everything you can in ClickUp, so keep it private; Wise only reads your tasks."));
+        }
+        BoardKind::Trello => {
+            // The key is letters and digits only; anything else would be refused on Connect anyway.
+            let key = key.trim();
+            let token_url = format!(
+                "https://trello.com/1/authorize?expiration=never&scope=read&response_type=token&key={key}"
+            );
+            let token_button = if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                button("Get my token")
+                    .on_press(Message::Boards(Msg::OpenUrl(token_url)))
+                    .padding([4, 10])
+                    .style(outline)
+            } else {
+                button("Get my token (enter the API key first)")
+                    .padding([4, 10])
+                    .style(outline)
+            };
+            steps = steps
+                .push(step(1, "Open the Trello Power-Up admin page, create a Power-Up (any name) and generate an API key on its API key tab."))
+                .push(open("Open Trello Power-Ups", "https://trello.com/power-ups/admin".into()))
+                .push(step(2, "Paste the API key below, then press Get my token, press Allow, and copy the token Trello shows. It can only read."))
+                .push(token_button)
+                .push(step(3, "Paste the token below and press Connect."));
+        }
+    }
+    container(steps)
+        .padding(12)
+        .width(Fill)
+        .style(group_box)
+        .into()
 }
 
 fn labelled<'a>(name: &'static str, widget: Element<'a, Message>) -> Element<'a, Message> {

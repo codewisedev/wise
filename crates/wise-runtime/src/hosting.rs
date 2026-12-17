@@ -2,12 +2,11 @@
 //! Unlike the agent CLIs, a check here only runs `auth status`: it sends no prompt and spends no
 //! model allowance.
 use crate::{
-    connect::{Connection, find_in_path},
+    connect::{Connection, executable_for, find_in_path},
     provider,
 };
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
-const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,13 +50,13 @@ pub struct HostStatus {
     pub connection: Connection,
 }
 
-pub async fn detect(host: Host) -> HostStatus {
-    detect_executable(host, host.executable()).await
+pub async fn detect(host: Host, custom: Option<&str>) -> HostStatus {
+    detect_executable(host, &executable_for(host.executable(), custom)).await
 }
 
 /// Runs `<cli> auth status`: Connected when it exits 0, otherwise Failed with the CLI's reason.
-pub async fn test(host: Host) -> HostStatus {
-    test_executable(host, host.executable()).await
+pub async fn test(host: Host, custom: Option<&str>) -> HostStatus {
+    test_executable(host, &executable_for(host.executable(), custom)).await
 }
 
 async fn detect_executable(host: Host, executable: &str) -> HostStatus {
@@ -69,12 +68,7 @@ async fn detect_executable(host: Host, executable: &str) -> HostStatus {
             connection: Connection::NotInstalled,
         };
     };
-    let version = run(&path, &["--version"], VERSION_TIMEOUT)
-        .await
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| s.lines().next().map(|l| l.trim().to_owned()))
-        .unwrap_or_default();
+    let version = crate::connect::version_of(&path).await;
     HostStatus {
         host,
         path: Some(path),

@@ -357,8 +357,14 @@ pub(crate) fn skill_row<'a>(
             // Clipped here, not on the button, so the card's own border stays whole.
             container(
                 column![
-                    text(name).size(13).font(BOLD).wrapping(text::Wrapping::None),
-                    text(sub).size(12).style(muted_text).wrapping(text::Wrapping::None),
+                    text(name)
+                        .size(13)
+                        .font(BOLD)
+                        .wrapping(text::Wrapping::None),
+                    text(sub)
+                        .size(12)
+                        .style(muted_text)
+                        .wrapping(text::Wrapping::None),
                 ]
                 .spacing(2)
             )
@@ -440,16 +446,37 @@ fn base_button(
 /// The one main action: solid, inverse of the page (white on dark, black on light).
 pub(crate) fn primary(theme: &Theme, status: button::Status) -> button::Style {
     let t = tokens(theme);
-    base_button(theme, status, Some(theme.palette().text), t.canvas, t.hover, None)
+    base_button(
+        theme,
+        status,
+        Some(theme.palette().text),
+        t.canvas,
+        t.hover,
+        None,
+    )
 }
 /// A quiet filled button for the usual actions.
 pub(crate) fn secondary(theme: &Theme, status: button::Status) -> button::Style {
     let t = tokens(theme);
-    base_button(theme, status, Some(t.hover), theme.palette().text, t.active, Some(t.border_soft))
+    base_button(
+        theme,
+        status,
+        Some(t.hover),
+        theme.palette().text,
+        t.active,
+        Some(t.border_soft),
+    )
 }
 pub(crate) fn outline(theme: &Theme, status: button::Status) -> button::Style {
     let t = tokens(theme);
-    base_button(theme, status, None, theme.palette().text, t.hover, Some(t.border))
+    base_button(
+        theme,
+        status,
+        None,
+        theme.palette().text,
+        t.hover,
+        Some(t.border),
+    )
 }
 /// Text only: for low-emphasis actions.
 pub(crate) fn ghost(theme: &Theme, status: button::Status) -> button::Style {
@@ -461,10 +488,18 @@ pub(crate) fn ghost(theme: &Theme, status: button::Status) -> button::Style {
 /// Red text on a quiet fill: for actions that stop or delete something.
 pub(crate) fn destructive(theme: &Theme, status: button::Status) -> button::Style {
     let t = tokens(theme);
-    base_button(theme, status, Some(t.hover), theme.palette().danger, t.danger_wash, Some(t.border_soft))
+    base_button(
+        theme,
+        status,
+        Some(t.hover),
+        theme.palette().danger,
+        t.danger_wash,
+        Some(t.border_soft),
+    )
 }
 
 /// One row of the Services page: status dot and label, where the CLI was found, and its test button.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn service_card<'a>(
     name: String,
     executable: &'a str,
@@ -472,7 +507,11 @@ pub(crate) fn service_card<'a>(
     sign_in_hint: String,
     busy: bool,
     can_start: bool,
-    on_test: Message,
+    // `None` for a tool Wise can only find, not test.
+    on_test: Option<Message>,
+    // Service key and the text of its "Path to the program" field.
+    key: &'static str,
+    path: &'a str,
 ) -> Element<'a, Message> {
     let (label, level) = match status.map(|s| s.0) {
         Some(Connection::Connected) => ("Connected", Tone::Good),
@@ -508,30 +547,48 @@ pub(crate) fn service_card<'a>(
         }
         if *connection == Connection::NotInstalled {
             body = body.push(
-                text(format!("`{executable}` was not found on PATH."))
-                    .size(12)
-                    .style(muted_text),
+                text(format!(
+                    "`{executable}` was not found on PATH or in the usual install folders. If it is installed elsewhere, enter its path below."
+                ))
+                .size(12)
+                .style(muted_text),
             );
         }
     }
+    body = body.push(
+        row![
+            text_input(
+                &format!("Path to `{executable}`, or its folder (empty = automatic)"),
+                path
+            )
+            .on_input(move |v| Message::PathEdit(key.to_owned(), v))
+            .on_submit(Message::PathSave(key.to_owned()))
+            .padding(8)
+            .size(12)
+            .style(input_style),
+            button("Use path")
+                .on_press(Message::PathSave(key.to_owned()))
+                .padding([6, 12])
+                .style(outline),
+        ]
+        .spacing(8)
+        .align_y(iced::Center),
+    );
     let installed = status.is_some_and(|s| s.1.is_some());
-    let test = button(if busy {
-        "Testing…"
-    } else {
-        "Test connection"
-    })
-    .on_press_maybe((installed && can_start).then_some(on_test))
-    .padding([8, 16])
-    .style(secondary);
-    container(
-        row![body.width(Fill), test]
-            .spacing(16)
-            .align_y(iced::Center),
-    )
-    .padding(16)
-    .width(Fill)
-    .style(card)
-    .into()
+    let mut line = row![body.width(Fill)].spacing(16).align_y(iced::Center);
+    if let Some(on_test) = on_test {
+        line = line.push(
+            button(if busy {
+                "Testing…"
+            } else {
+                "Test connection"
+            })
+            .on_press_maybe((installed && can_start).then_some(on_test))
+            .padding([8, 16])
+            .style(secondary),
+        );
+    }
+    container(line).padding(16).width(Fill).style(card).into()
 }
 
 pub(crate) fn tone<'a>(label: String, level: Tone) -> iced::widget::Text<'a> {
@@ -647,7 +704,11 @@ pub(crate) mod icon {
 }
 /// One icon glyph at the sidebar size, in the muted colour.
 pub(crate) fn icon_text<'a>(glyph: char) -> iced::widget::Text<'a> {
-    text(glyph.to_string()).font(ICON_FONT).size(16).width(20).style(muted_text)
+    text(glyph.to_string())
+        .font(ICON_FONT)
+        .size(16)
+        .width(20)
+        .style(muted_text)
 }
 
 fn field_border(theme: &Theme, focused: bool, hovered: bool) -> iced::Border {
@@ -677,7 +738,11 @@ pub(crate) fn input_style(theme: &Theme, status: text_input::Status) -> text_inp
         border: field_border(theme, focused, hovered),
         icon: t.muted,
         placeholder: t.muted,
-        value: if disabled { t.muted } else { theme.palette().text },
+        value: if disabled {
+            t.muted
+        } else {
+            theme.palette().text
+        },
         selection: t.accent.scale_alpha(0.35),
     }
 }
@@ -722,22 +787,25 @@ pub(crate) fn history_card<'a>(
     // Clipped here, not on the button, so the card's own border stays whole.
     let body = container(
         column![
-            text(title).size(13).font(BOLD).wrapping(text::Wrapping::None),
-            text(detail).size(12).style(muted_text).wrapping(text::Wrapping::None),
+            text(title)
+                .size(13)
+                .font(BOLD)
+                .wrapping(text::Wrapping::None),
+            text(detail)
+                .size(12)
+                .style(muted_text)
+                .wrapping(text::Wrapping::None),
         ]
         .spacing(2),
     )
     .clip(true)
     .width(Fill);
-    button(
-        row![tile, body].spacing(10)
-        .align_y(iced::Center),
-    )
-    .on_press(message)
-    .width(Fill)
-    .padding([8, 10])
-    .style(row_card_style(selected))
-    .into()
+    button(row![tile, body].spacing(10).align_y(iced::Center))
+        .on_press(message)
+        .width(Fill)
+        .padding([8, 10])
+        .style(row_card_style(selected))
+        .into()
 }
 
 /// Button chrome for a list card: bordered, washed when selected, lightened on hover.

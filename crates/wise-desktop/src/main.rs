@@ -1,7 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod app_icon;
 mod boards;
 mod gates_view;
-mod app_icon;
 mod sessions;
 mod tray;
 mod ui;
@@ -27,11 +27,51 @@ use uuid::Uuid;
 use wise_domain::*;
 use wise_runtime::{
     Engine, catalog,
-    connect::{self, Connection, ServiceStatus},
+    connect::{self, Connection, ServiceStatus, ToolStatus},
     hosting::{self, Host, HostStatus},
     manage::{self, McpServer, Plugin, PluginAction},
     place,
+    prefs::{SavedState, ServicePrefs},
 };
+
+/// The last saved results of the agent CLIs, shown until a fresh check replaces them.
+fn remembered_services(prefs: &ServicePrefs) -> Vec<ServiceStatus> {
+    connect::SERVICES
+        .iter()
+        .filter_map(|p| {
+            let saved = prefs.state(p.executable())?;
+            Some(ServiceStatus {
+                provider: *p,
+                path: Some(PathBuf::from(&saved.path)),
+                version: saved.version.clone(),
+                connection: saved_connection(saved),
+            })
+        })
+        .collect()
+}
+
+fn remembered_hosts(prefs: &ServicePrefs) -> Vec<HostStatus> {
+    Host::ALL
+        .iter()
+        .filter_map(|h| {
+            let saved = prefs.state(h.executable())?;
+            Some(HostStatus {
+                host: *h,
+                path: Some(PathBuf::from(&saved.path)),
+                version: saved.version.clone(),
+                connection: saved_connection(saved),
+            })
+        })
+        .collect()
+}
+
+fn saved_connection(saved: &SavedState) -> Connection {
+    if saved.ok {
+        Connection::Connected
+    } else {
+        Connection::Failed(saved.message.clone())
+    }
+}
 
 /// Pixels the pointer must travel before a press on a card counts as a drag rather than a click.
 const DRAG_THRESHOLD: f32 = 6.0;
@@ -90,6 +130,12 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         min_size: Some(iced::Size::new(640., 480.)),
         exit_on_close_request: false,
         icon: window::icon::from_rgba(app_icon::app_icon_rgba(128), 128, 128).ok(),
+        // Must match wise.desktop (and its StartupWMClass), or the dock shows a second, generic
+        // app next to the pinned one.
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: "wise".into(),
+            ..Default::default()
+        },
         ..Default::default()
     })
     .run();
@@ -324,6 +370,11 @@ struct Wise {
     drop_end: bool,
     filter_restored: bool,
     services: Vec<ServiceStatus>,
+    /// The user's own CLI paths and the last connection results, kept between runs.
+    prefs: ServicePrefs,
+    /// Path fields in Settings → Services, by service key, until the user saves them.
+    path_drafts: HashMap<String, String>,
+    antigravity: Option<ToolStatus>,
     testing: Option<Provider>,
     hosts: Vec<HostStatus>,
     /// Per provider: the models and skills its own CLI already has.
@@ -476,6 +527,11 @@ enum Message {
     CursorMoved(Point),
     Noop,
     Detected(Vec<ServiceStatus>),
+    AntigravityDetected(ToolStatus),
+    /// A service's path field changed: its key and the text.
+    PathEdit(String, String),
+    /// Use the typed path for this service key and look again.
+    PathSave(String),
     TestService(Provider),
     ServiceTested(ServiceStatus),
     DragStart(Uuid),
@@ -534,6 +590,7 @@ enum Message {
 impl Wise {
     fn boot(engine: Engine, tray: tray::TrayState, smoke: bool) -> (Self, Task<Message>) {
         let load = engine.clone();
+        let prefs = ServicePrefs::load(engine.root());
         (
             Self {
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -591,9 +648,11 @@ impl Wise {
                 drop_before: None,
                 drop_end: false,
                 filter_restored: false,
-                services: vec![],
+                services: remembered_services(&prefs),
                 testing: None,
-                hosts: vec![],
+                hosts: remembered_hosts(&prefs),
+                path_drafts: HashMap::new(),
+                antigravity: None,
                 catalog: vec![],
                 testing_host: None,
                 resource_kind: ResourceKind::Folder,
@@ -609,7 +668,8 @@ impl Wise {
                 sessions: sessions::State::default(),
                 terminal_run: None,
                 show_workflow: false,
-                boards: boards::State::default(),
+                boards: boards::State::remembered(&prefs),
+                prefs,
                 inbox_tab: InboxTab::Unread,
                 settings_tab: SettingsTab::General,
                 hover: HashMap::new(),
@@ -1189,13 +1249,32 @@ impl Wise {
                         _ => new,
                     })
                     .collect();
+                self.persist_services();
+            }
+            Message::AntigravityDetected(status) => self.antigravity = Some(status),
+            Message::PathEdit(key, value) => {
+                self.path_drafts.insert(key, value);
+            }
+            Message::PathSave(key) => {
+                let value = self.path_drafts.get(&key).cloned().unwrap_or_default();
+                self.prefs.set_path(&key, &value);
+                if let Err(e) = self.prefs.save(self.engine.root()) {
+                    self.error = e;
+                }
+                // The old results belonged to the old path.
+                self.services.clear();
+                self.hosts.clear();
+                self.antigravity = None;
+                self.rechecking = true;
+                return self.detect_services();
             }
             Message::TestService(provider) => {
                 if self.testing.is_none() {
                     self.testing = Some(provider);
                     let root = self.engine.root().to_path_buf();
+                    let custom = self.custom_path(provider.executable());
                     return Task::perform(
-                        async move { connect::test(&root, provider).await },
+                        async move { connect::test(&root, provider, custom.as_deref()).await },
                         Message::ServiceTested,
                     );
                 }
@@ -1205,6 +1284,7 @@ impl Wise {
                 self.services.retain(|s| s.provider != status.provider);
                 self.services.push(status);
                 self.services.sort_by_key(|s| s.provider != Provider::Codex);
+                self.persist_services();
             }
             Message::AgentChoice(choice) => self.assigned_agent = Some(choice.id),
             Message::ToggleServiceSkill(name, enabled) => {
@@ -1381,12 +1461,14 @@ impl Wise {
                         _ => new,
                     })
                     .collect();
+                self.persist_services();
             }
             Message::TestHost(host) => {
                 if self.testing_host.is_none() {
                     self.testing_host = Some(host);
+                    let custom = self.custom_path(host.executable());
                     return Task::perform(
-                        async move { hosting::test(host).await },
+                        async move { hosting::test(host, custom.as_deref()).await },
                         Message::HostTested,
                     );
                 }
@@ -1396,6 +1478,7 @@ impl Wise {
                 self.hosts.retain(|h| h.host != status.host);
                 self.hosts.push(status);
                 self.hosts.sort_by_key(|h| h.host != Host::GitHub);
+                self.persist_services();
             }
             Message::AddMcp => {
                 let (provider, name, target) = (
@@ -1864,7 +1947,10 @@ impl Wise {
                                 ),
                             }));
                         }
-                        _ => self.error = "Enter how often it repeats, as a whole number above zero".into(),
+                        _ => {
+                            self.error =
+                                "Enter how often it repeats, as a whole number above zero".into()
+                        }
                     }
                 }
             }
@@ -2276,24 +2362,72 @@ impl Wise {
                 Message::CatalogLoaded,
             ),
             Task::perform(
-                async {
-                    let (codex, claude) = tokio::join!(
-                        connect::detect(Provider::Codex),
-                        connect::detect(Provider::Claude)
-                    );
-                    vec![codex, claude]
+                {
+                    let (codex, claude) = (self.custom_path("codex"), self.custom_path("claude"));
+                    async move {
+                        let (codex, claude) = tokio::join!(
+                            connect::detect(Provider::Codex, codex.as_deref()),
+                            connect::detect(Provider::Claude, claude.as_deref())
+                        );
+                        vec![codex, claude]
+                    }
                 },
                 Message::Detected,
             ),
             Task::perform(
-                async {
-                    let (github, gitlab) =
-                        tokio::join!(hosting::detect(Host::GitHub), hosting::detect(Host::GitLab));
-                    vec![github, gitlab]
+                {
+                    let (github, gitlab) = (self.custom_path("gh"), self.custom_path("glab"));
+                    async move {
+                        let (github, gitlab) = tokio::join!(
+                            hosting::detect(Host::GitHub, github.as_deref()),
+                            hosting::detect(Host::GitLab, gitlab.as_deref())
+                        );
+                        vec![github, gitlab]
+                    }
                 },
                 Message::HostsDetected,
             ),
+            Task::perform(
+                {
+                    let path = self.custom_path("antigravity");
+                    async move { connect::detect_tool(&connect::ANTIGRAVITY, path.as_deref()).await }
+                },
+                Message::AntigravityDetected,
+            ),
         ])
+    }
+    /// The user's own path for a service, when they set one.
+    fn custom_path(&self, key: &str) -> Option<String> {
+        self.prefs.path(key).map(str::to_owned)
+    }
+    /// Writes the services' last results so the next start shows them at once.
+    fn persist_services(&mut self) {
+        let mut remember = |key: &str, path: &Option<PathBuf>, version: &str, c: &Connection| {
+            let state = |ok: bool, message: String| SavedState {
+                ok,
+                path: path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                version: version.to_owned(),
+                message,
+                ..Default::default()
+            };
+            match c {
+                Connection::Connected => self.prefs.remember(key, state(true, String::new())),
+                Connection::Failed(m) => self.prefs.remember(key, state(false, m.clone())),
+                _ => self.prefs.forget(key),
+            }
+        };
+        for s in &self.services {
+            remember(s.provider.executable(), &s.path, &s.version, &s.connection);
+        }
+        for h in &self.hosts {
+            remember(h.host.executable(), &h.path, &h.version, &h.connection);
+        }
+        if let Err(e) = self.prefs.save(self.engine.root()) {
+            self.error = e;
+        }
     }
     /// Where the dragged card would land in `lane`: `None` = no target (leave it),
     /// `Some(None)` = last, `Some(Some(card))` = just before `card`. Dragging down within
@@ -2619,7 +2753,8 @@ impl Wise {
         text_input(label, value)
             .on_input(move |s| Message::Field(key, s))
             .padding(10)
-            .style(input_style).into()
+            .style(input_style)
+            .into()
     }
     /// Titled folders and GitHub/GitLab repositories of a project, with a form to add more.
     fn resources_section<'a>(&'a self, project: &'a Project) -> Element<'a, Message> {
@@ -2710,7 +2845,8 @@ impl Wise {
         let how = |label: &'static str, value: RunHow| {
             let b = button(text(label).size(13))
                 .on_press(Message::RunHow(value))
-                .padding([5, 14]).style(primary);
+                .padding([5, 14])
+                .style(primary);
             if self.run_how == value {
                 b
             } else {
@@ -2726,7 +2862,9 @@ impl Wise {
                 });
                 row![
                     button("Run agent")
-                        .on_press_maybe(in_terminal.then_some(Message::OpenTerminal)).padding([8, 16]).style(primary),
+                        .on_press_maybe(in_terminal.then_some(Message::OpenTerminal))
+                        .padding([8, 16])
+                        .style(primary),
                     button("Run in background")
                         .on_press(Message::Start)
                         .padding([8, 16])
@@ -2756,7 +2894,9 @@ impl Wise {
                         .style(picker_style)
                         .menu_style(picker_menu),
                     button("Run workflow")
-                        .on_press_maybe(self.run_workflow.map(|_| Message::StartWorkflow)).padding([8, 16]).style(primary),
+                        .on_press_maybe(self.run_workflow.map(|_| Message::StartWorkflow))
+                        .padding([8, 16])
+                        .style(primary),
                 ]
                 .spacing(10)
                 .align_y(iced::Center)
@@ -3867,6 +4007,26 @@ mod tests {
         let (mut app, _) = Wise::boot(engine, crate::tray::TrayState::default(), false);
         app.polling = false;
         app
+    }
+
+    #[tokio::test]
+    async fn last_results_and_custom_paths_come_back_after_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = booted(&tmp);
+        let _ = app.update(Message::ServiceTested(ServiceStatus {
+            provider: Provider::Claude,
+            path: Some("/opt/claude".into()),
+            version: "1.0".into(),
+            connection: Connection::Connected,
+        }));
+        let _ = app.update(Message::PathEdit("glab".into(), " /opt/glab ".into()));
+        let _ = app.update(Message::PathSave("glab".into()));
+        drop(app);
+        let again = booted(&tmp);
+        let claude = again.service(Provider::Claude).unwrap();
+        assert_eq!(claude.connection, Connection::Connected);
+        assert_eq!(claude.path.as_deref(), Some(std::path::Path::new("/opt/claude")));
+        assert_eq!(again.prefs.path("glab"), Some("/opt/glab"));
     }
 
     #[tokio::test]
