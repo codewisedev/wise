@@ -1,0 +1,5 @@
+Wise is an independent Rust implementation of a local agent workspace.
+Multica was consulted as a behavioral reference. No Multica source code or
+branding assets are included. Wise is not affiliated with or endorsed by
+Multica or its producers. Third-party dependencies retain their own licenses.
+Release bundles must include THIRD_PARTY_NOTICES.md and dependency license texts.

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Keep in step with crates/wise-desktop/src/app_icon.rs (same shape, drawn in code there). -->
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="113" fill="#0e1422"/>
+  <polyline points="123,159 189,364 256,236 323,364 389,159" fill="none" stroke="#f4f6fa" stroke-width="56" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

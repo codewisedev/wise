@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Wise
+Comment=Your local agent workspace
+Exec=wise
+Icon=wise
+Terminal=false
+Categories=Development;ProjectManagement;
+StartupWMClass=wise

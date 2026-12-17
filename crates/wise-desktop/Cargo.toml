@@ -1,0 +1,31 @@
+[package]
+name = "wise-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wise"
+path = "src/main.rs"
+
+[dependencies]
+wise-domain.workspace = true
+wise-runtime.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "x11", "wayland", "tokio", "markdown", "highlighter"] }
+iced_term = "0.8"
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.3"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+tray-icon = {version="0.28",default-features=false}
+
+[dev-dependencies]
+tempfile = "3"
+# Already in the build via iced; only the tests use it, to run the tasks `update` returns.
+iced_runtime = "0.14"

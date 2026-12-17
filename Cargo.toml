@@ -1,0 +1,37 @@
+[workspace]
+members = ["crates/*"]
+# `cargo run` / `cargo build` at the root target only the app, not the test-only protocol fixture.
+default-members = ["crates/wise-desktop"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.95"
+
+[workspace.dependencies]
+wise-domain = { path = "crates/wise-domain" }
+wise-storage = { path = "crates/wise-storage" }
+wise-runtime = { path = "crates/wise-runtime" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time", "signal"] }
+
+# Everyday `--release`: fast to build, still fast to run.
+[profile.release]
+strip = true
+codegen-units = 16
+
+# Slow, smallest/fastest build for packaged releases: `cargo build --profile dist`.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+
+# Iced's software renderer is unusably slow unoptimized: optimize dependencies even in debug builds.
+[profile.dev.package."*"]
+opt-level = 3

@@ -1,0 +1,9 @@
+/target/
+*.db
+*.db-shm
+*.db-wal
+/dist/
+/releases/
+/.claude/
+/.agents/
+/graphify-out/

@@ -1,0 +1,21 @@
+[package]
+name = "wise-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wise-domain.workspace = true
+wise-storage.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+directories = "6"
+fs2 = "0.4"
+libc = "0.2"
+ureq = "3.6.0"
+oo7 = "0.7.3"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,14 @@
+mod agents;
+mod board;
+mod diff;
+mod inbox;
+mod issues;
+mod mcp;
+mod overview;
+mod projects;
+mod runs;
+pub(crate) mod schedules;
+mod settings;
+mod shell;
+mod skills;
+mod timeline;

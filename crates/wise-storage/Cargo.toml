@@ -1,0 +1,16 @@
+[package]
+name = "wise-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wise-domain.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+rusqlite = { version = "0.38", features = ["bundled", "backup"] }
+
+[dev-dependencies]
+tempfile = "3"
