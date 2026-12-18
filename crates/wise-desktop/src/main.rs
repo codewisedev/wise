@@ -375,6 +375,9 @@ struct Wise {
     /// Path fields in Settings → Services, by service key, until the user saves them.
     path_drafts: HashMap<String, String>,
     antigravity: Option<ToolStatus>,
+    /// Result of the last version check of Antigravity, once the user ran it.
+    antigravity_test: Option<Connection>,
+    testing_antigravity: bool,
     testing: Option<Provider>,
     hosts: Vec<HostStatus>,
     /// Per provider: the models and skills its own CLI already has.
@@ -528,6 +531,8 @@ enum Message {
     Noop,
     Detected(Vec<ServiceStatus>),
     AntigravityDetected(ToolStatus),
+    TestAntigravity,
+    AntigravityTested(ToolStatus),
     /// A service's path field changed: its key and the text.
     PathEdit(String, String),
     /// Use the typed path for this service key and look again.
@@ -548,6 +553,7 @@ enum Message {
     Start,
     SaveAgent,
     NewAgent,
+    DeleteAgent(Uuid),
     SaveSkill,
     NewSkill,
     AddComment,
@@ -653,6 +659,8 @@ impl Wise {
                 hosts: remembered_hosts(&prefs),
                 path_drafts: HashMap::new(),
                 antigravity: None,
+                antigravity_test: prefs.state("antigravity").map(saved_connection),
+                testing_antigravity: false,
                 catalog: vec![],
                 testing_host: None,
                 resource_kind: ResourceKind::Folder,
@@ -1252,6 +1260,51 @@ impl Wise {
                 self.persist_services();
             }
             Message::AntigravityDetected(status) => self.antigravity = Some(status),
+            Message::TestAntigravity => {
+                if !self.testing_antigravity {
+                    self.testing_antigravity = true;
+                    let path = self.custom_path("antigravity");
+                    return Task::perform(
+                        async move {
+                            connect::detect_tool(&connect::ANTIGRAVITY, path.as_deref()).await
+                        },
+                        Message::AntigravityTested,
+                    );
+                }
+            }
+            Message::AntigravityTested(status) => {
+                self.testing_antigravity = false;
+                // Starting and printing a version is all this proves; it cannot tell if the user is signed in.
+                let result = match (&status.path, status.version.is_empty()) {
+                    (Some(_), false) => Connection::Connected,
+                    (Some(_), true) => Connection::Failed(
+                        "It started but printed no version. Run it once in a terminal.".into(),
+                    ),
+                    (None, _) => Connection::NotInstalled,
+                };
+                let path = status.path.as_ref().map(|p| p.display().to_string());
+                match &result {
+                    Connection::Connected | Connection::Failed(_) => self.prefs.remember(
+                        "antigravity",
+                        SavedState {
+                            ok: result == Connection::Connected,
+                            path: path.unwrap_or_default(),
+                            version: status.version.clone(),
+                            message: match &result {
+                                Connection::Failed(m) => m.clone(),
+                                _ => String::new(),
+                            },
+                            ..Default::default()
+                        },
+                    ),
+                    _ => self.prefs.forget("antigravity"),
+                }
+                if let Err(e) = self.prefs.save(self.engine.root()) {
+                    self.error = e;
+                }
+                self.antigravity_test = Some(result);
+                self.antigravity = Some(status);
+            }
             Message::PathEdit(key, value) => {
                 self.path_drafts.insert(key, value);
             }
@@ -1265,6 +1318,8 @@ impl Wise {
                 self.services.clear();
                 self.hosts.clear();
                 self.antigravity = None;
+                self.antigravity_test = None;
+                self.prefs.forget("antigravity");
                 self.rechecking = true;
                 return self.detect_services();
             }
@@ -1742,6 +1797,12 @@ impl Wise {
                     self.form.lean_context = a.lean_context;
                     self.form.skill_ids = a.skill_ids.clone();
                 }
+            }
+            Message::DeleteAgent(id) => {
+                self.confirm = None;
+                let task = self.apply(Command::DeleteAgent(id));
+                let _ = self.update(Message::NewAgent);
+                return task;
             }
             Message::NewAgent => {
                 self.agent = None;
@@ -4027,6 +4088,20 @@ mod tests {
         assert_eq!(claude.connection, Connection::Connected);
         assert_eq!(claude.path.as_deref(), Some(std::path::Path::new("/opt/claude")));
         assert_eq!(again.prefs.path("glab"), Some("/opt/glab"));
+    }
+
+    #[tokio::test]
+    async fn antigravity_check_is_connected_only_when_it_prints_a_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = booted(&tmp);
+        let tool = |version: &str| ToolStatus {
+            path: Some("/opt/agy".into()),
+            version: version.into(),
+        };
+        let _ = app.update(Message::AntigravityTested(tool("agy 1.0")));
+        assert_eq!(app.antigravity_test, Some(Connection::Connected));
+        let _ = app.update(Message::AntigravityTested(tool("")));
+        assert!(matches!(app.antigravity_test, Some(Connection::Failed(_))));
     }
 
     #[tokio::test]

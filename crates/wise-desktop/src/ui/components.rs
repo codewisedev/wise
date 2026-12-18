@@ -520,16 +520,15 @@ pub(crate) fn service_card<'a>(
         Some(Connection::NotInstalled) => ("Not installed", Tone::Neutral),
         None => ("Checking…", Tone::Neutral),
     };
-    let mut body = column![
-        row![
-            tone("●".into(), level).size(13),
-            text(name).size(17).font(BOLD),
-            tone(label.into(), level).size(13)
-        ]
-        .spacing(8)
-        .align_y(iced::Center)
+    let mut head = row![
+        tone("●".into(), level).size(13),
+        text(name).size(17).font(BOLD),
+        tone(label.into(), level).size(13),
+        iced::widget::Space::new().width(Fill),
     ]
-    .spacing(6);
+    .spacing(8)
+    .align_y(iced::Center);
+    let mut body = column![].spacing(6);
     if let Some((connection, path, version)) = status {
         if let Some(path) = path {
             body = body.push(
@@ -575,20 +574,24 @@ pub(crate) fn service_card<'a>(
         .align_y(iced::Center),
     );
     let installed = status.is_some_and(|s| s.1.is_some());
-    let mut line = row![body.width(Fill)].spacing(16).align_y(iced::Center);
+    // The button sits at the right of the title line, above the details and the path field.
     if let Some(on_test) = on_test {
-        line = line.push(
+        head = head.push(
             button(if busy {
                 "Testing…"
             } else {
                 "Test connection"
             })
             .on_press_maybe((installed && can_start).then_some(on_test))
-            .padding([8, 16])
+            .padding([6, 14])
             .style(secondary),
         );
     }
-    container(line).padding(16).width(Fill).style(card).into()
+    container(column![head, body].spacing(10))
+        .padding(16)
+        .width(Fill)
+        .style(card)
+        .into()
 }
 
 pub(crate) fn tone<'a>(label: String, level: Tone) -> iced::widget::Text<'a> {

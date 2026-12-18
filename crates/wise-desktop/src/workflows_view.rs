@@ -400,7 +400,42 @@ impl Wise {
             step.permission_mode.as_str()
         };
         let selected = PERMISSION_MODES.iter().copied().find(|m| *m == mode);
+        // Claude Code and Codex agents: a step runs the interactive CLI of its agent.
+        let claude_agents: Vec<Choice> = self
+            .snapshot
+            .agents
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.provider,
+                    wise_domain::Provider::Claude | wise_domain::Provider::Codex
+                )
+            })
+            .map(|a| Choice {
+                id: a.id,
+                label: format!("{} ({})", a.name, a.provider),
+            })
+            .collect();
+        let none = Choice {
+            id: uuid::Uuid::nil(),
+            label: "No agent (use the options below)".into(),
+        };
+        let chosen = step
+            .agent_id
+            .and_then(|id| claude_agents.iter().find(|c| c.id == id).cloned())
+            .unwrap_or_else(|| none.clone());
+        let options: Vec<Choice> = std::iter::once(none).chain(claude_agents).collect();
         form = form
+            .push(labeled(
+                "Agent",
+                pick_list(options, Some(chosen), |c: Choice| {
+                    m(Msg::StepAgent((!c.id.is_nil()).then_some(c.id)))
+                })
+                .padding([6, 12])
+                .style(picker_style)
+                .menu_style(picker_menu)
+                .into(),
+            ))
             .push(editor(
                 "Instructions",
                 &wf.prompt_ed,

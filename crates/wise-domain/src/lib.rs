@@ -594,6 +594,8 @@ pub enum Command {
     },
     SaveIssue(Issue),
     SaveAgent(Agent),
+    /// Removes an agent, its schedules and its assignments; past runs keep their history.
+    DeleteAgent(Uuid),
     SaveWorkflow(Workflow),
     DeleteWorkflow(Uuid),
     SaveWorkflowRun(WorkflowRun),

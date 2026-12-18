@@ -19,6 +19,8 @@ use wise_runtime::{
     sync::{self, Account},
 };
 
+/// Width shared by the form's Create/Save and Cancel buttons.
+const FORM_BUTTON: f32 = 130.0;
 const DEFAULT_TIME: &str = "09:00";
 
 #[derive(Debug, Clone)]
@@ -30,6 +32,14 @@ pub enum Msg {
     Disconnected(BoardKind, Result<(), String>),
     /// Stop syncing the chosen project from this board; the credentials stay.
     RemoveConnection(BoardKind),
+    /// Open the form on this project's sync.
+    Edit(BoardKind, Uuid),
+    CloseForm,
+    /// Start a new sync for the first project that has none for this board.
+    NewSync(BoardKind),
+    /// Sync or remove one project's connection from the list.
+    SyncProject(BoardKind, Uuid),
+    RemoveProject(BoardKind, Uuid),
     OpenUrl(String),
     /// The stored credentials were re-checked (page open).
     Checked(BoardKind, Result<Account, String>),
@@ -73,6 +83,8 @@ pub struct Side {
 #[derive(Default)]
 pub struct State {
     sides: [Side; 2],
+    /// The board whose form is open; the form only shows while creating or editing a sync.
+    editing: Option<BoardKind>,
 }
 
 /// Key of a board's saved connection result in `ServicePrefs`.
@@ -319,6 +331,36 @@ impl Wise {
                 }
             }
             Msg::OpenUrl(url) => open_url(&url),
+            Msg::NewSync(kind) => {
+                let free = self.snapshot.projects.iter().map(|p| p.id).find(|id| {
+                    !self
+                        .snapshot
+                        .boards
+                        .iter()
+                        .any(|b| b.kind == kind && b.project_id == *id)
+                });
+                match free {
+                    Some(id) => {
+                        self.load_draft(kind, Some(id));
+                        self.boards.editing = Some(kind);
+                    }
+                    None => self.error = format!("Every project already has a {kind} sync."),
+                }
+            }
+            Msg::SyncProject(kind, project) => {
+                self.load_draft(kind, Some(project));
+                return self.boards_update(Msg::SyncNow(kind));
+            }
+            Msg::Edit(kind, project) => {
+                self.load_draft(kind, Some(project));
+                self.boards.editing = Some(kind);
+            }
+            Msg::CloseForm => self.boards.editing = None,
+            Msg::RemoveProject(kind, project) => {
+                self.confirm = None;
+                self.load_draft(kind, Some(project));
+                return self.boards_update(Msg::RemoveConnection(kind));
+            }
             Msg::Scope(kind, scope) => self.side_mut(kind).scope = scope.id,
             Msg::Enabled(kind, on) => self.side_mut(kind).enabled = on,
             Msg::Save(kind) => {
@@ -344,6 +386,7 @@ impl Wise {
                     next_at: None,
                     last: None,
                 };
+                self.boards.editing = None;
                 return self.apply(Command::SaveBoard(board));
             }
             Msg::SyncNow(kind) => {
@@ -493,12 +536,104 @@ impl Wise {
                 .style(muted_text),
         ]
         .spacing(10);
-        for kind in BoardKind::ALL {
+        page = page.push(self.sync_list());
+        if let Some(kind) = self.boards.editing {
             page = page.push(self.board_card(kind));
         }
         iced::widget::scrollable(page.padding([0, 4]))
             .height(Fill)
             .into()
+    }
+
+    /// Every saved sync, each with its own Sync now and Remove, and a button to add another.
+    fn sync_list(&self) -> Element<'_, Message> {
+        let mut list = column![text("Your board syncs").size(17).font(BOLD)].spacing(8);
+        if self.snapshot.boards.is_empty() {
+            list = list.push(
+                text("None yet. Connect a board in Settings → Services, then create a sync below.")
+                    .size(12)
+                    .style(muted_text),
+            );
+        }
+        for b in &self.snapshot.boards {
+            let project = self
+                .snapshot
+                .projects
+                .iter()
+                .find(|p| p.id == b.project_id)
+                .map_or("Unknown project", |p| p.name.as_str());
+            let target = if b.scope.is_empty() {
+                "all"
+            } else {
+                side_choice_name(&self.side(b.kind).account, &b.scope)
+            };
+            let when = match (b.daily_minutes, b.next_at.filter(|_| b.enabled)) {
+                (None, _) => "manual".to_owned(),
+                (Some(m), None) => format!("daily {} (off)", format_time(m)),
+                (Some(m), Some(next)) => format!(
+                    "daily {} · next {}",
+                    format_time(m),
+                    next.with_timezone(&chrono::Local).format("%a %b %d, %H:%M")
+                ),
+            };
+            let mut info = column![
+                text(format!("{project}  ←  {} · {target}", b.kind)).size(14),
+                text(when).size(12).style(muted_text),
+            ]
+            .spacing(2);
+            if let Some(last) = &b.last {
+                info = info.push(
+                    tone(
+                        format!(
+                            "Last sync {}: {}",
+                            last.at.with_timezone(&chrono::Local).format("%b %d, %H:%M"),
+                            last.message
+                        ),
+                        if last.ok { Tone::Good } else { Tone::Bad },
+                    )
+                    .size(12),
+                );
+            }
+            let syncing = self.side(b.kind).syncing;
+            list = list.push(
+                container(
+                    row![
+                        info.width(Fill),
+                        button("Edit")
+                            .on_press(Message::Boards(Msg::Edit(b.kind, b.project_id)))
+                            .style(outline),
+                        button(if syncing { "Syncing…" } else { "Sync now" })
+                            .on_press_maybe(
+                                (!syncing)
+                                    .then_some(Message::Boards(Msg::SyncProject(b.kind, b.project_id)))
+                            )
+                            .style(outline),
+                        self.confirm_button(
+                            "Remove",
+                            format!("board-remove-{}", b.id),
+                            Message::Boards(Msg::RemoveProject(b.kind, b.project_id)),
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Center),
+                )
+                .padding(12)
+                .width(Fill)
+                .style(card),
+            );
+        }
+        let mut add = row![].spacing(8);
+        for kind in BoardKind::ALL {
+            add = add.push(
+                button(text(format!("+ New {kind} sync")))
+                    .on_press_maybe(
+                        self.is_connected(kind).then_some(Message::Boards(Msg::NewSync(kind))),
+                    )
+                    .padding([8, 16])
+                    .style(primary),
+            );
+        }
+        list.push(add).into()
     }
 
     fn board_card(&self, kind: BoardKind) -> Element<'_, Message> {
@@ -529,6 +664,15 @@ impl Wise {
             );
             return container(body).padding(16).width(Fill).style(card).into();
         }
+        body = body.push(
+            text(if self.saved_board(kind).is_some() {
+                "Editing this project's sync. Pick another project to edit or add its own."
+            } else {
+                "New sync: choose the project and the board, then press Create sync."
+            })
+            .size(12)
+            .style(muted_text),
+        );
         let projects = self.projects();
         let project = projects
             .iter()
@@ -587,97 +731,24 @@ impl Wise {
                     .into(),
             ));
         let saved = self.saved_board(kind);
-        let mut actions = row![
-            button("Save")
-                .on_press(Message::Boards(Msg::Save(kind)))
-                .padding([8, 16])
-                .style(primary),
-            button(if side.syncing {
-                "Syncing…"
+        let actions = row![
+            button(if saved.is_some() {
+                "Save changes"
             } else {
-                "Sync now"
+                "Create sync"
             })
-            .on_press_maybe(
-                (saved.is_some() && !side.syncing).then_some(Message::Boards(Msg::SyncNow(kind)))
-            )
-            .style(outline),
+            .on_press(Message::Boards(Msg::Save(kind)))
+            .width(FORM_BUTTON)
+            .padding([8, 16])
+            .style(primary),
+            button("Cancel")
+                .on_press(Message::Boards(Msg::CloseForm))
+                .width(FORM_BUTTON)
+                .padding([8, 16])
+                .style(outline),
         ]
         .spacing(10);
-        if saved.is_some() {
-            actions = actions.push(
-                button("Stop syncing this project")
-                    .on_press(Message::Boards(Msg::RemoveConnection(kind)))
-                    .style(outline),
-            );
-        }
-        if saved.is_none() {
-            actions = actions.push(
-                text("Save first to enable Sync now.")
-                    .size(12)
-                    .style(muted_text),
-            );
-        }
         body = body.push(actions);
-        if let Some(b) = saved {
-            if let Some(next) = b.next_at.filter(|_| b.enabled) {
-                body = body.push(
-                    text(format!(
-                        "Next daily sync: {}",
-                        next.with_timezone(&chrono::Local).format("%a %b %d, %H:%M")
-                    ))
-                    .size(12)
-                    .style(muted_text),
-                );
-            }
-            if let Some(last) = &b.last {
-                body = body.push(
-                    tone(
-                        format!(
-                            "Last sync {}: {}",
-                            last.at.with_timezone(&chrono::Local).format("%b %d, %H:%M"),
-                            last.message
-                        ),
-                        if last.ok { Tone::Good } else { Tone::Bad },
-                    )
-                    .size(12),
-                );
-            }
-        }
-        // Every project that follows this board, so several can each use their own.
-        let following: Vec<&BoardConnection> = self
-            .snapshot
-            .boards
-            .iter()
-            .filter(|b| b.kind == kind)
-            .collect();
-        if !following.is_empty() {
-            let mut list =
-                column![text("Projects following this board").size(13).font(BOLD)].spacing(4);
-            for b in following {
-                let project = self
-                    .snapshot
-                    .projects
-                    .iter()
-                    .find(|p| p.id == b.project_id)
-                    .map_or("Unknown project", |p| p.name.as_str());
-                let target = if b.scope.is_empty() {
-                    "all"
-                } else {
-                    side_choice_name(&side.account, &b.scope)
-                };
-                let choice = Choice {
-                    id: b.project_id,
-                    label: project.to_owned(),
-                };
-                list = list.push(
-                    button(text(format!("{project}  ←  {target}")).size(12))
-                        .on_press(Message::Boards(Msg::Project(kind, choice)))
-                        .padding([4, 8])
-                        .style(button::text),
-                );
-            }
-            body = body.push(list);
-        }
         container(body).padding(16).width(Fill).style(card).into()
     }
 }

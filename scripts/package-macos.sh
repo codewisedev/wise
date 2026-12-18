@@ -10,7 +10,7 @@ cp target/dist/wise "$bundle/Contents/MacOS/Wise"
 cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>CFBundleName</key><string>Wise</string><key>CFBundleIdentifier</key><string>app.wise.desktop</string><key>CFBundleExecutable</key><string>Wise</string><key>CFBundleVersion</key><string>0.2.0</string><key>CFBundlePackageType</key><string>APPL</string><key>NSHighResolutionCapable</key><true/></dict></plist>
+<plist version="1.0"><dict><key>CFBundleName</key><string>Wise</string><key>CFBundleIdentifier</key><string>app.wise.desktop</string><key>CFBundleExecutable</key><string>Wise</string><key>CFBundleVersion</key><string>0.3.0</string><key>CFBundlePackageType</key><string>APPL</string><key>NSHighResolutionCapable</key><true/></dict></plist>
 PLIST
 cp LICENSE NOTICE THIRD_PARTY_NOTICES.md "$bundle/Contents/Resources/"
 cp -R dependency-licenses "$bundle/Contents/Resources/"

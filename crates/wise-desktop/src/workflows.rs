@@ -88,6 +88,8 @@ pub enum Msg {
     PromptEdit(text_editor::Action),
     SystemEdit(text_editor::Action),
     ToggleSkill(Uuid),
+    /// The saved agent a step starts from; `None` clears it.
+    StepAgent(Option<Uuid>),
     ToggleMcp(String),
     DisableSkills(bool),
     LeanContext(bool),
@@ -719,6 +721,7 @@ impl Wise {
                 }
             }
             Msg::ToggleSkill(id) => self.edit_step(|s| toggle(&mut s.skill_ids, &id)),
+            Msg::StepAgent(id) => self.edit_step(|s| s.agent_id = id),
             Msg::ToggleMcp(name) => self.edit_step(|s| toggle(&mut s.mcp_servers, &name)),
             Msg::DisableSkills(on) => self.edit_step(|s| s.disable_skills = on),
             Msg::LeanContext(on) => self.edit_step(|s| s.lean_context = on),
@@ -1015,14 +1018,31 @@ impl Wise {
             return Task::none();
         };
         let index = run.record.current;
-        let Some(step) = run.record.current_step().cloned() else {
+        let Some(mut step) = run.record.current_step().cloned() else {
             return Task::none();
         };
         if step.kind == StepKind::Confirm || run.record.state != WorkflowRunState::Running {
             return Task::none();
         }
         let config = read_claude_config();
-        let claude = self.wf.claude.clone().unwrap_or_else(claude_executable);
+        let mut claude = self.wf.claude.clone().unwrap_or_else(claude_executable);
+        // Set when the step's agent is a Codex one: the program to start in place of `claude`.
+        let mut codex: Option<String> = None;
+        if let (StepKind::Agent, Some(id)) = (step.kind, step.agent_id) {
+            let Some(agent) = self.snapshot.agents.iter().find(|a| a.id == id) else {
+                return self.fail_current(format!(
+                    "The agent chosen for \"{}\" no longer exists. Pick another in the workflow editor.",
+                    step.name
+                ));
+            };
+            step = launcher::with_agent(&step, agent);
+            match (agent.provider, agent.executable.trim()) {
+                (wise_domain::Provider::Codex, "") => codex = Some("codex".into()),
+                (wise_domain::Provider::Codex, exe) => codex = Some(exe.to_owned()),
+                (_, "") => {}
+                (_, exe) => claude = exe.to_owned(),
+            }
+        }
         // Reopen the step's earlier conversation when there is one; otherwise start a new one.
         let earlier = run.sessions.get(&index).copied();
         let resume = resume && earlier.is_some();
@@ -1092,7 +1112,18 @@ impl Wise {
                 previous: previous.map(|i| (i, run.workflow.steps[i].name.as_str(), approved(i))),
             };
             match step.kind {
-                StepKind::Agent => launcher::claude_launch(&step, &context),
+                StepKind::Agent => match &codex {
+                    Some(program) => {
+                        let home = std::env::var_os("CODEX_HOME")
+                            .map(PathBuf::from)
+                            .or_else(|| {
+                                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex"))
+                            })
+                            .unwrap_or_default();
+                        launcher::codex_launch(&step, &context, program, &home)
+                    }
+                    None => launcher::claude_launch(&step, &context),
+                },
                 _ => Ok(launcher::tool_launch(&step, &context)),
             }
         };

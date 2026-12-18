@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
-use wise_domain::{RunExtra, Skill, Step};
+use wise_domain::{Agent, RunExtra, Skill, Step};
 
 /// What to run, where, and with which environment.
 #[derive(Debug, Clone, PartialEq)]
@@ -229,6 +229,99 @@ fn write_mcp_config(step: &Step, ctx: &Context) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// The step's own instructions followed by the instructions of each skill it uses.
+fn system_text(step: &Step, ctx: &Context) -> Result<String> {
+    let mut system = step.system_prompt.trim().to_owned();
+    for id in &step.skill_ids {
+        let skill = ctx
+            .skills
+            .iter()
+            .find(|s| s.id == *id)
+            .ok_or_else(|| Error("A skill used by this step no longer exists".into()))?;
+        system.push_str(&format!(
+            "\n\n## Skill: {}\n{}",
+            skill.name,
+            skill.instructions.trim()
+        ));
+    }
+    Ok(system.trim().to_owned())
+}
+
+/// The interactive `codex` command for an agent step. Codex has no system-prompt flag, so the
+/// step's instructions lead the prompt. It has no Stop hook flag either; its `notify` setting runs
+/// a command when a turn ends, which touches the same marker file Claude's hook does. No sandbox
+/// or approval flag is passed: Codex asks the user as it normally does. Its MCP servers come from
+/// its own configuration.
+pub fn codex_launch(step: &Step, ctx: &Context, program: &str, codex_home: &Path) -> Result<Launch> {
+    let touch = format!(
+        "touch {}",
+        shell_quote(&stop_marker(ctx.run_dir, ctx.index).to_string_lossy())
+    );
+    // A JSON array of strings is also a TOML one, which is how `-c` reads its value.
+    let notify = format!("notify={}", json!(["sh", "-c", touch, "wise"]));
+    let mut args: Vec<String> = vec![];
+    if ctx.resume {
+        let id = crate::terminal::codex_session_in(codex_home, ctx.worktree)
+            .ok_or_else(|| Error("This step has no saved Codex chat to reopen".into()))?;
+        args.push("resume".into());
+        args.extend(["-c".into(), notify]);
+        if !step.model.trim().is_empty() {
+            args.extend(["--model".into(), step.model.trim().to_owned()]);
+        }
+        args.push(id);
+    } else {
+        args.extend(["-c".into(), notify]);
+        if !step.model.trim().is_empty() {
+            args.extend(["--model".into(), step.model.trim().to_owned()]);
+        }
+        let system = system_text(step, ctx)?;
+        let mut text = prompt(step, ctx);
+        if !system.is_empty() {
+            text = format!("## Instructions for this step\n{system}\n\n{text}");
+        }
+        // A prompt starting with `-` would be read as a flag.
+        if text.starts_with('-') {
+            text = format!("Task:\n{text}");
+        }
+        if text.len() > crate::terminal::MAX_PROMPT_BYTES {
+            return Err(Error("The task is too long to pass on the command line".into()));
+        }
+        args.push(text);
+    }
+    Ok(Launch {
+        program: program.to_owned(),
+        args,
+        env: HashMap::new(),
+        cwd: ctx.worktree.to_owned(),
+    })
+}
+
+/// The step as it runs when it has a saved agent: the agent's model, standing instructions,
+/// skills, MCP servers and lean context are the starting point, and anything the step sets itself
+/// wins (its model) or adds to them (its instructions, skills).
+pub fn with_agent(step: &Step, agent: &Agent) -> Step {
+    let mut out = step.clone();
+    if out.model.trim().is_empty() {
+        out.model.clone_from(&agent.model);
+    }
+    out.system_prompt = [agent.prompt.trim(), step.system_prompt.trim()]
+        .iter()
+        .filter(|p| !p.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    for id in &agent.skill_ids {
+        if !out.skill_ids.contains(id) {
+            out.skill_ids.push(*id);
+        }
+    }
+    if out.mcp_servers.is_empty() {
+        out.mcp_servers.clone_from(&agent.mcp_servers);
+    }
+    out.lean_context |= agent.lean_context;
+    out
+}
+
 /// The interactive `claude` command for an agent step. The prompt comes first: several flags take
 /// a list and would swallow a prompt placed after them.
 pub fn claude_launch(step: &Step, ctx: &Context) -> Result<Launch> {
@@ -265,19 +358,7 @@ pub fn claude_launch(step: &Step, ctx: &Context) -> Result<Launch> {
         "--disallowed-tools",
         &split_list(&step.disallowed_tools).join(","),
     );
-    let mut system = step.system_prompt.trim().to_owned();
-    for id in &step.skill_ids {
-        let skill = ctx
-            .skills
-            .iter()
-            .find(|s| s.id == *id)
-            .ok_or_else(|| Error("A skill used by this step no longer exists".into()))?;
-        system.push_str(&format!(
-            "\n\n## Skill: {}\n{}",
-            skill.name,
-            skill.instructions.trim()
-        ));
-    }
+    let system = system_text(step, ctx)?;
     flag("--append-system-prompt", system.trim());
     for dir in &step.plugin_dirs {
         flag("--plugin-dir", dir);
@@ -372,6 +453,61 @@ mod tests {
         args.iter()
             .position(|a| a == flag)
             .map(|i| args[i + 1].as_str())
+    }
+
+    #[test]
+    fn a_codex_step_signals_its_turn_end_through_notify_and_leads_with_its_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut step = Step::agent("Plan", "Make a plan.", "");
+        step.model = "gpt-x".into();
+        step.system_prompt = "Be brief.".into();
+        let home = tempfile::tempdir().unwrap();
+        let launch =
+            codex_launch(&step, &ctx(dir.path(), &[], None), "/opt/codex", home.path()).unwrap();
+        assert_eq!(launch.program, "/opt/codex");
+        assert_eq!(launch.args[0], "-c");
+        let marker = stop_marker(dir.path(), 2).to_string_lossy().into_owned();
+        let notify: Value =
+            serde_json::from_str(launch.args[1].strip_prefix("notify=").unwrap()).unwrap();
+        assert_eq!(notify[2], format!("touch '{marker}'"));
+        assert_eq!(value_after(&launch.args, "--model"), Some("gpt-x"));
+        let text = launch.args.last().unwrap();
+        assert!(text.starts_with("## Instructions for this step\nBe brief."));
+        assert!(text.contains("Make a plan."));
+        // Reopening needs a saved Codex chat in the folder; none exists here.
+        let mut reopen = ctx(dir.path(), &[], None);
+        reopen.resume = true;
+        assert!(codex_launch(&step, &reopen, "codex", home.path()).is_err());
+    }
+
+    #[test]
+    fn a_steps_agent_supplies_defaults_the_step_can_override_or_add_to() {
+        let skill = Uuid::new_v4();
+        let agent = Agent {
+            id: Uuid::new_v4(),
+            name: "A".into(),
+            provider: wise_domain::Provider::Claude,
+            executable: "/opt/claude".into(),
+            arguments: vec![],
+            model: "sonnet".into(),
+            prompt: "Be brief.".into(),
+            service_skills: vec![],
+            mcp_servers: vec!["gitnexus".into()],
+            lean_context: true,
+            skill_ids: vec![skill],
+        };
+        let mut step = Step::agent("Write", "Do it", "");
+        let merged = with_agent(&step, &agent);
+        assert_eq!(merged.model, "sonnet");
+        assert_eq!(merged.system_prompt, "Be brief.");
+        assert_eq!(merged.skill_ids, [skill]);
+        assert_eq!(merged.mcp_servers, ["gitnexus"]);
+        assert!(merged.lean_context);
+        step.model = "opus".into();
+        step.system_prompt = "Plan first.".into();
+        let merged = with_agent(&step, &agent);
+        assert_eq!(merged.model, "opus");
+        assert_eq!(merged.system_prompt, "Be brief.\n\nPlan first.");
     }
 
     #[test]

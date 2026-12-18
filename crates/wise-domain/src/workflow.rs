@@ -59,6 +59,9 @@ pub struct Step {
     pub id: Uuid,
     pub kind: StepKind,
     pub name: String,
+    /// Agent: a saved Claude Code agent whose executable, model, instructions, skills and MCP
+    /// servers this step starts from; the step's own options add to or override them.
+    pub agent_id: Option<Uuid>,
     /// Agent: what to do. Confirm: the question shown to the user.
     pub prompt: String,
     /// Tool: the shell command.

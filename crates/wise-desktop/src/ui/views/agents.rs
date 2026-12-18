@@ -83,7 +83,7 @@ impl Wise {
         page = page
             .push(text("Editors").size(12).font(BOLD).style(muted_text))
             .push(
-                text("Wise only looks for these; there is no connection to test.")
+                text("The check runs `--version`: it shows the program starts, not that you are signed in.")
                     .size(12)
                     .style(muted_text),
             );
@@ -92,15 +92,19 @@ impl Wise {
         let antigravity = self
             .antigravity
             .as_ref()
-            .map(|a| (if a.path.is_some() { &FOUND } else { &MISSING }, a));
+            .map(|a| match (&self.antigravity_test, a.path.is_some()) {
+                (_, false) => (&MISSING, a),
+                (Some(tested), true) => (tested, a),
+                (None, true) => (&FOUND, a),
+            });
         page = page.push(service_card(
             "Antigravity".into(),
             connect::ANTIGRAVITY[0],
             antigravity.map(|(c, a)| (c, a.path.as_deref(), a.version.as_str())),
             String::new(),
-            false,
-            false,
-            None,
+            self.testing_antigravity,
+            !self.testing_antigravity,
+            Some(Message::TestAntigravity),
             "antigravity",
             self.path_text("antigravity"),
         ));
@@ -179,6 +183,13 @@ impl Wise {
             .width(Fill)
             .style(group_box),
         );
+        if let Some(id) = self.agent {
+            editor = editor.push(self.confirm_button(
+                "Delete agent",
+                format!("agent-delete-{id}"),
+                Message::DeleteAgent(id),
+            ));
+        }
         editor=editor.push(button("Save agent").on_press(Message::SaveAgent).padding([8, 16]).style(primary)).push(text("Authenticate providers with their own CLI. Wise does not store provider credentials.").size(12));
         column![
             top,

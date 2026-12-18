@@ -619,6 +619,29 @@ impl Store {
                 }
                 self.put("agent", agent.id, &agent)?;
             }
+            Command::DeleteAgent(id) => {
+                let _: Agent = self.get("agent", id)?;
+                if self
+                    .list::<Run>("run")?
+                    .iter()
+                    .any(|r| r.agent_id == id && !r.state.terminal())
+                {
+                    return Err(Error("This agent has a run in progress. Stop it first.".into()));
+                }
+                // A schedule without its agent could only fail every time it fires.
+                for schedule in self.list::<Schedule>("schedule")? {
+                    if schedule.agent_id == id {
+                        self.remove("schedule", schedule.id)?;
+                    }
+                }
+                for mut issue in self.list::<Issue>("issue")? {
+                    if issue.agent_id == Some(id) {
+                        issue.agent_id = None;
+                        self.put("issue", issue.id, &issue)?;
+                    }
+                }
+                self.remove("agent", id)?;
+            }
             Command::SaveWorkflow(workflow) => {
                 nonempty(&workflow.name, "Workflow name")?;
                 let mut seen = std::collections::HashSet::new();
@@ -1548,6 +1571,57 @@ mod transaction_tests {
         settings.labels = vec![" ops ".into(), "design".into()];
         s.apply(Command::SaveSettings(settings)).unwrap();
         assert_eq!(s.snapshot().unwrap().settings.labels, ["ops", "design"]);
+    }
+
+    #[test]
+    fn deleting_an_agent_removes_its_schedules_and_assignments_but_not_run_history() {
+        let (_t, store, _p, _b) = board_store();
+        let issue = store.snapshot().unwrap().issues.first().map(|i| i.id);
+        let issue = issue.unwrap_or_else(|| {
+            let project = store.snapshot().unwrap().projects[0].id;
+            store
+                .apply(Command::CreateIssue {
+                    project_id: project,
+                    title: "t".into(),
+                    description: String::new(),
+                    due_at: None,
+                    labels: vec![],
+                })
+                .unwrap();
+            store.snapshot().unwrap().issues[0].id
+        });
+        let agent = Uuid::new_v4();
+        store
+            .apply(Command::SaveAgent(Agent {
+                id: agent,
+                name: "A".into(),
+                provider: Provider::Fixture,
+                executable: String::new(),
+                arguments: vec![],
+                model: String::new(),
+                prompt: String::new(),
+                service_skills: vec![],
+                mcp_servers: vec![],
+                lean_context: false,
+                skill_ids: vec![],
+            }))
+            .unwrap();
+        store
+            .apply(Command::SaveSchedule(Schedule {
+                id: Uuid::new_v4(),
+                issue_id: issue,
+                agent_id: agent,
+                interval_minutes: 5,
+                next_at: Utc::now(),
+                enabled: true,
+                missed: 0,
+                resource_id: None,
+            }))
+            .unwrap();
+        store.apply(Command::DeleteAgent(agent)).unwrap();
+        let snapshot = store.snapshot().unwrap();
+        assert!(snapshot.agents.is_empty() && snapshot.schedules.is_empty());
+        assert!(store.apply(Command::DeleteAgent(agent)).is_err(), "already gone");
     }
 
     #[test]
