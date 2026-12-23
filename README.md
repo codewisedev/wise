@@ -1,3 +1,5 @@
+![Wise: hand off the work, keep the final say. The Wise robot beside a finished task that waits for approval](docs/cover.png)
+
 # Wise
 
 A native Rust workspace for projects, issues, and coding agents on one computer.
@@ -5,8 +7,6 @@ A native Rust workspace for projects, issues, and coding agents on one computer.
 Wise stores application data locally and launches installed agents in isolated Git worktrees, in a folder you pick, or in private scratch space. It has no application server, account system, telemetry, or dependency on Multica services. Provider CLIs may use the internet and their existing accounts.
 
 ![Overview: what needs you, due dates, activity, run health and token usage](docs/screenshots/overview.png)
-
-![Board: drag issues between Backlog, Ready, Running, Review and Done](docs/screenshots/board.png)
 
 ## Run
 
