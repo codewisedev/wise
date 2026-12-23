@@ -1,13 +1,14 @@
 //! The pet process: a small see-through window with the robot and, when it has something to say,
 //! a speech bubble above it.
+#[cfg(target_os = "linux")]
+use super::x11;
 use super::{Colors, Mood, Reply, State, sprite};
 use iced::{
-    Background, Border, Color, Element, Event,
-    Length::Fill,
-    Point, Size, Subscription, Task, Theme, alignment,
+    Background, Border, Color, Element, Event, Point, Rectangle, Size, Subscription, Task, Theme,
+    Vector, alignment,
     futures::SinkExt,
     mouse, padding,
-    widget::{Space, button, column, container, image, row, text},
+    widget::{Space, button, container, image, pin, row, stack, text},
     window,
 };
 use std::{
@@ -20,9 +21,16 @@ use std::{
 /// Screen pixels per art pixel.
 const SCALE: f32 = 3.0;
 const PET: f32 = sprite::SIZE as f32 * SCALE;
-/// The room a bubble gets; it only exists while something is said, so the rest of the time the
-/// window covers nothing but the robot.
+/// The room a bubble gets.
 const BUBBLE: Size = Size::new(272.0, 88.0);
+/// The window on X11: room for a bubble on every side of the robot in its middle. It keeps this
+/// size, and is cut down to the robot and the bubble there is. Growing it with the bubble does not
+/// work there: the new area is black until the next frame, and moving a window under a resting
+/// pointer tells it that the pointer left, which closes the bubble again.
+const ROOM: Size = Size::new(2.0 * BUBBLE.width - PET, 2.0 * BUBBLE.height + PET);
+/// The window elsewhere. It takes the pointer as a whole, so it covers nothing but the robot and
+/// grows while something is said.
+const TIGHT: Size = Size::new(PET, PET);
 /// Distance from the screen's corner on the first day.
 const MARGIN: Point = Point::new(28.0, 60.0);
 /// Movement that makes a press a drag instead of a click.
@@ -38,29 +46,13 @@ const DOZE: u64 = 180 * sprite::FPS;
 /// has to be known when it is created.
 static LEFT_AT: OnceLock<Option<Point>> = OnceLock::new();
 
-/// Where the pointer is on the screen, in physical pixels, straight from the X server. Pointer
-/// events are relative to the window, and while the window itself is being moved X11 does not say
-/// from which of its places they were measured.
-#[cfg(target_os = "linux")]
-fn pointer() -> Option<Point> {
-    use x11rb::{connection::Connection, protocol::xproto::ConnectionExt, rust_connection};
-    static X: OnceLock<Option<(rust_connection::RustConnection, u32)>> = OnceLock::new();
-    if crate::ui::components::native_wayland() {
-        return None;
-    }
-    let (server, root) = X
-        .get_or_init(|| {
-            let (server, screen) = x11rb::connect(None).ok()?;
-            let root = server.setup().roots.get(screen)?.root;
-            Some((server, root))
-        })
-        .as_ref()?;
-    let at = server.query_pointer(*root).ok()?.reply().ok()?;
-    Some(Point::new(at.root_x.into(), at.root_y.into()))
-}
 #[cfg(not(target_os = "linux"))]
-fn pointer() -> Option<Point> {
-    None
+mod x11 {
+    pub fn pointer() -> Option<iced::Point> {
+        None
+    }
+    pub fn clear(_: u32) {}
+    pub fn cut(_: u32, _: &[iced::Rectangle]) {}
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +62,8 @@ enum Message {
     /// Wise has gone.
     Gone,
     Opened(window::Id),
+    /// The window with the number the system knows it by.
+    Ready(window::Id, u64),
     Monitor(Option<Size>),
     At(Option<Point>),
     Scale(f32),
@@ -79,7 +73,7 @@ enum Message {
 
 struct Press {
     /// Where on the robot it was grabbed.
-    grip: iced::Vector,
+    grip: Vector,
     from: Point,
     dragging: bool,
 }
@@ -87,6 +81,10 @@ struct Press {
 struct Pet {
     file: PathBuf,
     window: Option<window::Id>,
+    /// The window on the X server; `None` elsewhere.
+    x11: Option<u32>,
+    /// The window's size while nothing is said: `ROOM` or `TIGHT`.
+    rest: Size,
     monitor: Option<Size>,
     scale: f32,
     state: State,
@@ -107,6 +105,8 @@ struct Pet {
     /// Top left of the window, as the system last reported it.
     origin: Point,
     placed: (Point, Size),
+    /// What the X11 window was last cut down to.
+    parts: Vec<Rectangle>,
     shown: bool,
 }
 
@@ -115,47 +115,65 @@ pub fn run(file: PathBuf) -> iced::Result {
         .ok()
         .and_then(|b| serde_json::from_slice::<[f32; 2]>(&b).ok())
         .map(|[x, y]| Point::new(x, y));
+    let rest = if cfg!(target_os = "linux") && !crate::ui::components::native_wayland() {
+        ROOM
+    } else {
+        TIGHT
+    };
     let position = match left_at {
-        Some(point) => window::Position::Specific(point),
+        Some(point) => window::Position::Specific(point - middle(rest)),
         None => window::Position::SpecificWith(corner),
     };
     let _ = LEFT_AT.set(left_at);
-    iced::application(move || Pet::boot(file.clone()), Pet::update, Pet::view)
-        .title("Wise pet")
-        .theme(|_: &Pet| Theme::Dark)
-        .style(|_, _| iced::theme::Style {
-            background_color: Color::TRANSPARENT,
-            text_color: Color::WHITE,
-        })
-        .subscription(Pet::subscription)
-        .window(window::Settings {
-            size: Size::new(PET, PET),
-            position,
-            decorations: false,
-            transparent: true,
-            resizable: false,
-            level: window::Level::AlwaysOnTop,
-            #[cfg(target_os = "linux")]
-            platform_specific: window::settings::PlatformSpecific {
-                application_id: "wise-pet".into(),
-                // Not a window the desktop manages: no dock entry, no Alt+Tab, always in front.
-                override_redirect: true,
-            },
-            #[cfg(target_os = "windows")]
-            platform_specific: window::settings::PlatformSpecific {
-                skip_taskbar: true,
-                ..Default::default()
-            },
+    iced::application(
+        move || Pet::boot(file.clone(), rest),
+        Pet::update,
+        Pet::view,
+    )
+    .title("Wise pet")
+    .theme(|_: &Pet| Theme::Dark)
+    .style(|_, _| iced::theme::Style {
+        background_color: Color::TRANSPARENT,
+        text_color: Color::WHITE,
+    })
+    .subscription(Pet::subscription)
+    .window(window::Settings {
+        size: rest,
+        position,
+        // On X11 it is shown once it is see-through.
+        visible: rest != ROOM,
+        decorations: false,
+        transparent: true,
+        resizable: false,
+        level: window::Level::AlwaysOnTop,
+        #[cfg(target_os = "linux")]
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: "wise-pet".into(),
+            // Not a window the desktop manages: no dock entry, no Alt+Tab, always in front.
+            override_redirect: true,
+        },
+        #[cfg(target_os = "windows")]
+        platform_specific: window::settings::PlatformSpecific {
+            skip_taskbar: true,
             ..Default::default()
-        })
-        .run()
+        },
+        ..Default::default()
+    })
+    .run()
 }
 
-fn corner(window: Size, monitor: Size) -> Point {
-    Point::new(
-        (monitor.width - window.width - MARGIN.x).max(0.0),
-        (monitor.height - window.height - MARGIN.y).max(0.0),
-    )
+/// From the corner of a window at rest to the robot in its middle.
+fn middle(rest: Size) -> Vector {
+    Vector::new((rest.width - PET) / 2.0, (rest.height - PET) / 2.0)
+}
+
+/// Where the window goes to put the robot near the corner of the screen.
+fn corner(rest: Size, monitor: Size) -> Point {
+    let robot = Point::new(
+        (monitor.width - PET - MARGIN.x).max(0.0),
+        (monitor.height - PET - MARGIN.y).max(0.0),
+    );
+    robot - middle(rest)
 }
 
 /// Lines from Wise, read on their own thread because standard input cannot be waited on otherwise.
@@ -184,13 +202,16 @@ fn answer(reply: Reply) {
 }
 
 impl Pet {
-    fn boot(file: PathBuf) -> (Self, Task<Message>) {
-        (Self::new(file), Task::none())
+    fn boot(file: PathBuf, rest: Size) -> (Self, Task<Message>) {
+        (Self::new(file, rest), Task::none())
     }
-    fn new(file: PathBuf) -> Self {
+    fn new(file: PathBuf, rest: Size) -> Self {
+        let at = LEFT_AT.get().copied().flatten().unwrap_or_default();
         Self {
             file,
             window: None,
+            x11: None,
+            rest,
             monitor: None,
             scale: 1.0,
             state: State::default(),
@@ -203,10 +224,11 @@ impl Pet {
             menu: false,
             press: None,
             cursor: Point::ORIGIN,
-            at: LEFT_AT.get().copied().flatten().unwrap_or_default(),
+            at,
             origin: Point::ORIGIN,
-            placed: (Point::ORIGIN, Size::new(PET, PET)),
-            shown: true,
+            placed: (at - middle(rest), rest),
+            parts: vec![],
+            shown: rest != ROOM,
         }
     }
     fn mood(&self) -> Mood {
@@ -240,26 +262,50 @@ impl Pet {
             || self.menu
             || self.press.is_some()
     }
-    /// The window that holds the robot at `at`, and the bubble if there is one: towards the middle
-    /// of the screen, above the robot unless it stands at the very top.
+    /// The window that holds the robot at `at`, and the bubble if there is one.
     fn frame(&self) -> (Point, Size) {
-        if self.words().is_none() && !self.menu {
-            return (self.at, Size::new(PET, PET));
+        let size = if self.grown() {
+            Size::new(BUBBLE.width, PET + BUBBLE.height)
+        } else {
+            self.rest
+        };
+        (self.at - self.robot(), size)
+    }
+    fn talking(&self) -> bool {
+        self.words().is_some() || self.menu
+    }
+    fn grown(&self) -> bool {
+        self.rest == TIGHT && self.talking()
+    }
+    /// Where in the window the robot stands.
+    fn robot(&self) -> Vector {
+        if self.grown() {
+            let bubble = self.bubble_place();
+            Vector::new((-bubble.x).max(0.0), (-bubble.y).max(0.0))
+        } else {
+            middle(self.rest)
         }
-        let x = if self.leans_left() {
-            self.at.x + PET - BUBBLE.width
-        } else {
-            self.at.x
-        };
-        let y = if self.under() {
-            self.at.y
-        } else {
-            self.at.y - BUBBLE.height
-        };
-        (
-            Point::new(x, y),
-            Size::new(BUBBLE.width, PET + BUBBLE.height),
+    }
+    /// From the robot to the bubble: towards the middle of the screen, above the robot unless it
+    /// stands at the very top.
+    fn bubble_place(&self) -> Vector {
+        Vector::new(
+            if self.leans_left() {
+                PET - BUBBLE.width
+            } else {
+                0.0
+            },
+            if self.under() { PET } else { -BUBBLE.height },
         )
+    }
+    /// What there is of the window, in its physical pixels: the robot, and the bubble's room.
+    fn parts(&self) -> Vec<Rectangle> {
+        let robot = Point::ORIGIN + self.robot();
+        let bubble = Rectangle::new(robot + self.bubble_place(), BUBBLE);
+        std::iter::once(Rectangle::new(robot, TIGHT))
+            .chain(self.talking().then_some(bubble))
+            .map(|part| part * self.scale)
+            .collect()
     }
     fn leans_left(&self) -> bool {
         // Screens side by side share one coordinate space.
@@ -269,7 +315,7 @@ impl Pet {
     fn under(&self) -> bool {
         self.at.y < BUBBLE.height
     }
-    /// Moves, resizes, shows or hides the window when what it should hold has changed.
+    /// Moves, resizes, cuts, shows or hides the window when what it should hold has changed.
     fn arrange(&mut self) -> Task<Message> {
         let Some(id) = self.window else {
             return Task::none();
@@ -282,6 +328,13 @@ impl Pet {
             }
             tasks.push(window::move_to(id, frame.0));
             self.placed = frame;
+        }
+        if let Some(window) = self.x11 {
+            let parts = self.parts();
+            if parts != self.parts {
+                x11::cut(window, &parts);
+                self.parts = parts;
+            }
         }
         let visible = self.visible();
         if visible != self.shown {
@@ -322,7 +375,15 @@ impl Pet {
         match message {
             Message::Gone => return iced::exit(),
             Message::Opened(id) => {
+                return window::raw_id::<Message>(id).map(move |number| Message::Ready(id, number));
+            }
+            Message::Ready(id, number) => {
                 self.window = Some(id);
+                if self.rest == ROOM {
+                    let window = number as u32; // X11 numbers have 32 bits
+                    x11::clear(window);
+                    self.x11 = Some(window);
+                }
                 return Task::batch([
                     window::monitor_size(id).map(Message::Monitor),
                     window::position(id).map(Message::At),
@@ -333,7 +394,7 @@ impl Pet {
             Message::Scale(scale) => self.scale = scale.max(0.1),
             Message::At(at) => {
                 if let Some(at) = at {
-                    self.at = at;
+                    self.at = at + middle(self.rest);
                     self.origin = at;
                     self.placed.0 = at;
                 }
@@ -379,7 +440,7 @@ impl Pet {
         match event {
             Event::Window(window::Event::Moved(origin)) => self.origin = origin,
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                self.cursor = self.origin + iced::Vector::new(position.x, position.y);
+                self.cursor = self.origin + Vector::new(position.x, position.y);
                 self.hovered = true;
                 let on_screen = self.pointer();
                 if let Some(press) = &mut self.press {
@@ -436,8 +497,8 @@ impl Pet {
     }
     /// The pointer on the screen, in the window's units.
     fn pointer(&self) -> Point {
-        match (self.window, pointer()) {
-            (Some(_), Some(at)) => Point::new(at.x / self.scale, at.y / self.scale),
+        match self.x11.and_then(|_| x11::pointer()) {
+            Some(at) => Point::new(at.x / self.scale, at.y / self.scale),
             // Elsewhere moves of the window and the pointer are reported in order, so the last
             // reported origin is the one the last pointer position was measured from.
             _ => self.cursor,
@@ -465,8 +526,9 @@ impl Pet {
             .width(PET)
             .height(PET)
             .filter_method(image::FilterMethod::Nearest);
-        // Follow the window's real size: for a moment after a change it is still the old one.
-        if self.placed.1.height <= PET {
+        let place = Point::ORIGIN + self.robot();
+        let robot = pin(robot).position(place);
+        if !self.talking() {
             return robot.into();
         }
         let side = if self.leans_left() {
@@ -474,23 +536,18 @@ impl Pet {
         } else {
             alignment::Horizontal::Left
         };
-        let (edge, bubble) = if self.under() {
+        let (edge, gap) = if self.under() {
             (alignment::Vertical::Top, padding::top(4))
         } else {
             (alignment::Vertical::Bottom, padding::bottom(4))
         };
         let bubble = container(self.bubble())
-            .width(Fill)
+            .width(BUBBLE.width)
             .height(BUBBLE.height)
             .align_x(side)
             .align_y(edge)
-            .padding(bubble);
-        let robot = container(robot).width(Fill).align_x(side);
-        if self.under() {
-            column![robot, bubble].into()
-        } else {
-            column![bubble, robot].into()
-        }
+            .padding(gap);
+        stack![robot, pin(bubble).position(place + self.bubble_place())].into()
     }
     fn bubble(&self) -> Element<'_, Message> {
         let colors = self.state.colors.clone();
@@ -564,7 +621,7 @@ mod tests {
     use crate::pet::Note;
 
     fn pet() -> Pet {
-        let mut pet = Pet::new("/nonexistent/pet.json".into());
+        let mut pet = Pet::new("/nonexistent/pet.json".into(), TIGHT);
         pet.monitor = Some(Size::new(1920.0, 1080.0));
         pet.at = Point::new(1700.0, 900.0);
         pet
@@ -639,6 +696,41 @@ mod tests {
             pet.frame().0,
             pet.at,
             "at the top left it opens down and right"
+        );
+    }
+
+    #[test]
+    fn on_x11_the_window_stands_still_and_is_cut_to_the_robot_and_its_bubble() {
+        let all = Rectangle::with_size(ROOM);
+        for (x, y) in [(10.0, 10.0), (10.0, 900.0), (1700.0, 10.0), (1700.0, 900.0)] {
+            let mut pet = Pet::new("/nonexistent/pet.json".into(), ROOM);
+            pet.monitor = Some(Size::new(1920.0, 1080.0));
+            pet.at = Point::new(x, y);
+            let still = pet.frame();
+            let robot = pet.parts();
+            assert_eq!(still.0 + (robot[0].position() - Point::ORIGIN), pet.at);
+            assert_eq!(
+                robot.len(),
+                1,
+                "a click beside the robot is not for the pet"
+            );
+            pet.state.say = "All quiet.".into();
+            pet.hovered = true;
+            assert_eq!(pet.frame(), still, "nothing moves under the pointer");
+            let parts = pet.parts();
+            assert_eq!(parts[0], robot[0]);
+            assert!(parts[1].is_within(&all), "the bubble fits at {x}, {y}");
+            assert_eq!(parts[0].intersection(&parts[1]), None);
+        }
+    }
+
+    #[test]
+    fn the_first_place_does_not_depend_on_the_windows_size() {
+        let screen = Size::new(1920.0, 1080.0);
+        assert_eq!(corner(TIGHT, screen), Point::new(1772.0, 900.0));
+        assert_eq!(
+            corner(ROOM, screen) + middle(ROOM),
+            corner(TIGHT, screen) + middle(TIGHT)
         );
     }
 

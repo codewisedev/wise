@@ -9,6 +9,8 @@ mod host;
 pub mod sprite;
 mod watch;
 mod window;
+#[cfg(target_os = "linux")]
+mod x11;
 pub use host::{Host, Reply};
 pub use watch::Watch;
 pub use window::run;

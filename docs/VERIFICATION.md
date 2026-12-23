@@ -17,7 +17,8 @@ Run with `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -
 
 ## Desktop pet (Xvfb, X11, 2026-12-23)
 - Exercised with synthetic input against the demo data: switched on in Settings, a background run that failed and one that completed, click on a notice (opens the Inbox), right-click → Hide pet (saves the setting), drag (quick, slow and after hovering; place saved), Back to the corner, a theme change, "Keep it when nothing is happening" off, hidden while idle and back for an approval, exit on Quit. The window's background is transparent. About 31 MB in a debug build.
-- NOT verified: a real GNOME or KDE session (XWayland), fractional scaling, several monitors, Windows, macOS.
+- Hovering, in a headless GNOME 50.1 Wayland session with every composed frame recorded (2026-12-24): no black frame in 44 first hovers after a fresh start, in 16 repeated hovers on a 240 Hz screen (the version before had one in all 16), or at the screen's edges. Clicks beside the robot reach the window behind it. Start, hide and show, menu and drag work as before, also when the pet is the first X11 program of the session. About 1% of one core in a debug build. Scale 1.5 and 2, and a screen without a compositor, on Xvfb.
+- NOT verified: a GNOME or KDE session on a real screen, fractional scaling on Wayland, several monitors, Windows, macOS.
 
 ## Offline
 - `unshare -rn cargo test --workspace --offline` (no network namespace): all 23 tests pass. Live provider tests excluded.
