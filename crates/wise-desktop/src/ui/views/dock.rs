@@ -79,7 +79,7 @@ impl Wise {
             let ink = if danger {
                 theme.palette().danger
             } else if active {
-                Color::WHITE
+                k.on_accent
             } else {
                 theme.palette().text
             };
@@ -100,8 +100,8 @@ impl Wise {
             )
             .center(BADGE)
             .style(|t: &Theme| container::Style {
-                background: Some(t.palette().danger.into()),
-                text_color: Some(Color::WHITE),
+                background: Some(tokens(t).badge.into()),
+                text_color: Some(tokens(t).on_badge),
                 border: iced::border::rounded(BADGE / 2.0),
                 ..Default::default()
             });

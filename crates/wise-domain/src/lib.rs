@@ -498,9 +498,21 @@ pub struct Notice {
     #[serde(default)]
     pub issue_id: Option<Uuid>,
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColorTheme {
+    Wise,
+    #[default]
+    Turquoise,
+    Persimmon,
+    Butter,
+    Pink,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub dark_mode: bool,
+    /// The colours of the dark mode; the light theme is always Wise's own.
+    #[serde(default)]
+    pub color_theme: ColorTheme,
     pub notifications: bool,
     pub max_parallel_runs: usize,
     /// Project the user last filtered Work pages by; `None` means all projects (the default).
@@ -541,6 +553,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             dark_mode: true,
+            color_theme: ColorTheme::default(),
             notifications: true,
             max_parallel_runs: 2,
             project_filter: None,

@@ -472,8 +472,8 @@ pub(crate) fn primary(theme: &Theme, status: button::Status) -> button::Style {
     base_button(
         theme,
         status,
-        Some(theme.palette().text),
-        t.canvas,
+        Some(t.action),
+        t.on_action,
         t.hover,
         None,
     )
@@ -621,7 +621,7 @@ pub(crate) fn tone<'a>(label: String, level: Tone) -> iced::widget::Text<'a> {
     text(label).style(move |theme: &Theme| text::Style {
         color: match level {
             Tone::Neutral => None,
-            Tone::Active => Some(tokens(theme).accent),
+            Tone::Active => Some(tokens(theme).second),
             Tone::Good => Some(theme.palette().success),
             Tone::Warn => Some(theme.palette().warning),
             Tone::Bad => Some(theme.palette().danger),

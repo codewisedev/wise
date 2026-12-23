@@ -1,5 +1,6 @@
 //! The settings view.
 use crate::ui::components::*;
+use crate::ui::theme::{NAMED, tokens};
 use crate::*;
 use iced::widget::{column, row};
 
@@ -14,12 +15,14 @@ impl Wise {
         };
         let tabs = tab_bar(vec![
             tab("General", SettingsTab::General),
+            tab("Appearance", SettingsTab::Appearance),
             tab("Board", SettingsTab::Board),
             tab("Services", SettingsTab::Services),
             tab("Data & backup", SettingsTab::Data),
         ]);
         let body: Element<'_, Message> = match self.settings_tab {
             SettingsTab::General => scrollable(self.settings_general()).height(Fill).into(),
+            SettingsTab::Appearance => scrollable(self.settings_appearance()).height(Fill).into(),
             SettingsTab::Board => scrollable(self.settings_board()).height(Fill).into(),
             SettingsTab::Services => self.services_view(),
             SettingsTab::Data => scrollable(self.settings_data()).height(Fill).into(),
@@ -36,14 +39,6 @@ impl Wise {
         };
         column![
             text("General").size(22),
-            group(
-                "Appearance",
-                setting_row(
-                    "Dark mode",
-                    "Switch off for the light theme.",
-                    toggler(settings.dark_mode).on_toggle(Message::Dark).into()
-                )
-            ),
             group(
                 "System",
                 column![
@@ -83,6 +78,61 @@ impl Wise {
         ]
         .spacing(18)
         .into()
+    }
+    fn settings_appearance(&self) -> Element<'_, Message> {
+        let settings = &self.snapshot.settings;
+        let wise = |name, dark: bool| {
+            let shown = crate::ui::theme::build(dark, ColorTheme::Wise);
+            let k = tokens(&shown);
+            let colors = [shown.palette().background, k.accent, k.action];
+            (name, colors, ColorTheme::Wise, dark)
+        };
+        let choices = [wise("Wise dark", true), wise("Wise light", false)]
+            .into_iter()
+            .chain(
+                NAMED
+                    .iter()
+                    .map(|n| (n.name, [n.background, n.main, n.second], n.theme, true)),
+            );
+        let mut list = column![].spacing(8);
+        for (name, colors, color_theme, dark) in choices {
+            let picked =
+                settings.dark_mode == dark && (!dark || settings.color_theme == color_theme);
+            let mut dots = row![].spacing(6);
+            for color in colors {
+                dots = dots.push(container(widget::Space::new()).width(22).height(22).style(
+                    move |t: &Theme| container::Style {
+                        background: Some(color.into()),
+                        border: iced::Border {
+                            color: tokens(t).border,
+                            width: 1.0,
+                            radius: 11.0.into(),
+                        },
+                        ..Default::default()
+                    },
+                ));
+            }
+            list = list.push(
+                button(
+                    row![
+                        dots,
+                        text(name).size(14).width(Fill),
+                        text(if picked { "Selected" } else { "" })
+                            .size(12)
+                            .style(muted_text),
+                    ]
+                    .spacing(14)
+                    .align_y(iced::Center),
+                )
+                .on_press(Message::Appearance(color_theme, dark))
+                .width(Fill)
+                .padding([10, 14])
+                .style(row_card_style(picked)),
+            );
+        }
+        column![text("Appearance").size(22), group("Theme", list.into())]
+            .spacing(18)
+            .into()
     }
     pub(crate) fn settings_data(&self) -> Element<'_, Message> {
         let has_path = !self.form.backup.trim().is_empty();

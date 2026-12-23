@@ -23,7 +23,7 @@ Local capabilities of the reference product, with Wise's status. "Done" means im
 | Inbox View all/Unread/Read tabs; tabbed Settings (General, Services, Data & backup) | 3 | Done | Newest 100 are shown; Mark all read moves items to Read; Services tab runs detection |
 | Documents page on an Obsidian vault: one group per project and per folder, create, Open in Obsidian; Wise lists notes and does not read them | 3 | Done | Vault found from Obsidian's settings or chosen; existing notes are never overwritten; up to 2000 notes; search and group filters; Sync now, and every 3s while the page is open |
 | Project colors | 3 | Done | Pick a swatch when creating a project or later; shown on board, issue list and board sync |
-| Settings, dark/light, parallel-run limit | 1 | Done | Toggle persists |
+| Settings: appearance (Turquoise and saffron by default, three more colour themes, Wise dark and light), parallel-run limit | 1 | Done | Choice persists |
 | Streamed, selectable transcripts; Markdown toggle; pagination | 1 | Done | 2,500-event run, copy text into a note |
 | Git diff review (committed, tracked, untracked) | 1 | Done | Fixture run, edit in worktree, diff shows change |
 | Fixture agent | 2 | Done | Offline run completes |

@@ -56,7 +56,7 @@ fn day_style(theme: &Theme, status: button::Status, on: bool, today: bool) -> bu
             _ => None,
         },
         text_color: match status {
-            _ if on => Color::WHITE,
+            _ if on => k.on_accent,
             button::Status::Disabled => k.muted.scale_alpha(0.5),
             _ => theme.palette().text,
         },

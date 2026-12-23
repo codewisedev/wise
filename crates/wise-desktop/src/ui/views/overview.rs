@@ -225,7 +225,7 @@ fn heat<'a>(cells: [[u32; 24]; HEAT_DAYS], now: NaiveDateTime) -> Element<'a, Me
                 if count == 0 {
                     tokens(t).active
                 } else {
-                    tokens(t).accent.scale_alpha(strength)
+                    tokens(t).second.scale_alpha(strength)
                 }
             }));
         }
@@ -407,7 +407,7 @@ impl Wise {
                         let color = match i {
                             _ if count == 0 => tokens(t).border,
                             0 => t.palette().danger,
-                            1 => tokens(t).accent,
+                            1 => tokens(t).second,
                             _ => tokens(t).muted,
                         };
                         container::Style {

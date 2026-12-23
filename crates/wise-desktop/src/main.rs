@@ -191,6 +191,7 @@ enum InboxTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     General,
+    Appearance,
     Board,
     Services,
     Data,
@@ -612,7 +613,8 @@ enum Message {
     Markdown(bool),
     Link(String),
     Docs(docs::Msg),
-    Dark(bool),
+    /// The colour theme, and whether it is a dark one.
+    Appearance(ColorTheme, bool),
     Notifications(bool),
     Backup,
     Quit,
@@ -746,7 +748,8 @@ impl Wise {
         )
     }
     fn theme(&self) -> Theme {
-        ui::theme::build(self.snapshot.settings.dark_mode)
+        let settings = &self.snapshot.settings;
+        ui::theme::build(settings.dark_mode, settings.color_theme)
     }
     fn subscription(&self) -> Subscription<Message> {
         let animating = self.modal_anim.is_animating(self.now)
@@ -2215,9 +2218,10 @@ impl Wise {
             Message::Link(url) => {
                 self.status = format!("Link: {url} — copy from transcript to open externally")
             }
-            Message::Dark(dark) => {
+            Message::Appearance(color_theme, dark_mode) => {
                 let mut settings = self.snapshot.settings.clone();
-                settings.dark_mode = dark;
+                settings.color_theme = color_theme;
+                settings.dark_mode = dark_mode;
                 return self.apply(Command::SaveSettings(settings));
             }
             Message::Notifications(enabled) => {
