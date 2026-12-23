@@ -43,6 +43,10 @@ Auto → Workflows chains agent, confirm and tool steps as a flowchart (start fr
 - The pull-request step pushes and opens a pull request for real, so keep its confirmation in place.
 - Closing the window keeps a running workflow alive in the tray; Quit hangs up its terminals and marks the run interrupted. A run is never restarted automatically.
 
+## Desktop pet
+
+Settings → Appearance → Desktop pet puts a small robot on your desktop. It types while agents work, waves when something waits for your approval, and tells you each notification. Click it to open Wise at the right page, drag it anywhere, right-click it to hide it. It stays only while Wise runs (also from the tray). On a Wayland desktop it needs XWayland, which GNOME and KDE include; without it the pet cannot stay on top or remember its place.
+
 ## Data and backups
 
 Data lives in the OS application-data directory (Linux: `~/.local/share/wise`) or the directory set by `WISE_DATA_DIR`. The Settings screen shows the exact path. Only one Wise instance may own a data directory.

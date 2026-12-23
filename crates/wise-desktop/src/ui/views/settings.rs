@@ -130,9 +130,66 @@ impl Wise {
                 .style(row_card_style(picked)),
             );
         }
-        column![text("Appearance").size(22), group("Theme", list.into())]
-            .spacing(18)
-            .into()
+        column![
+            text("Appearance").size(22),
+            group("Desktop pet", self.settings_pet()),
+            group("Theme", list.into())
+        ]
+        .spacing(18)
+        .into()
+    }
+    fn settings_pet(&self) -> Element<'_, Message> {
+        use crate::pet::{Mood, sprite};
+        let settings = &self.snapshot.settings;
+        let side = sprite::SIZE as u32;
+        let mood = if settings.pet {
+            Mood::Idle
+        } else {
+            Mood::Sleeping
+        };
+        let portrait = widget::image(widget::image::Handle::from_rgba(
+            side,
+            side,
+            sprite::draw(mood, 4, &self.pet_colors()),
+        ))
+        .width(80)
+        .height(80)
+        .filter_method(widget::image::FilterMethod::Nearest);
+        let mut rows = column![setting_row(
+            "Show the pet on the desktop",
+            "A small robot that types while a run is active, waves when something needs your approval, and tells you your notifications. Click it to open Wise.",
+            toggler(settings.pet).on_toggle(Message::Pet).into()
+        )]
+        .spacing(14)
+        .width(Fill);
+        if settings.pet {
+            rows = rows
+                .push(setting_row(
+                    "Keep it when nothing is happening",
+                    "Off: it only comes out for active runs, approvals and notifications.",
+                    toggler(settings.pet_stays)
+                        .on_toggle(Message::PetStays)
+                        .into(),
+                ))
+                .push(setting_row(
+                    "Place",
+                    "Drag it anywhere; it remembers the spot. Right-click it to hide it.",
+                    button("Back to the corner")
+                        .on_press(Message::PetHome)
+                        .style(outline)
+                        .into(),
+                ));
+        }
+        if !self.pet.host.error.is_empty() {
+            rows = rows.push(
+                text(&self.pet.host.error)
+                    .size(12)
+                    .style(|t: &Theme| text::Style {
+                        color: Some(t.palette().danger),
+                    }),
+            );
+        }
+        row![portrait, rows].spacing(18).into()
     }
     pub(crate) fn settings_data(&self) -> Element<'_, Message> {
         let has_path = !self.form.backup.trim().is_empty();

@@ -5287,6 +5287,7 @@ dependencies = [
  "uuid",
  "wise-domain",
  "wise-runtime",
+ "x11rb",
 ]
 
 [[package]]

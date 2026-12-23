@@ -524,6 +524,15 @@ pub struct Settings {
     /// Projects in the order the user arranged them; projects not listed follow in creation order.
     #[serde(default)]
     pub project_order: Vec<Uuid>,
+    /// The robot on the desktop that acts out what Wise is doing.
+    #[serde(default)]
+    pub pet: bool,
+    /// The pet stays on screen when there is nothing to tell.
+    #[serde(default = "yes")]
+    pub pet_stays: bool,
+}
+fn yes() -> bool {
+    true
 }
 /// Trims and checks label names: not empty, at most 32 characters, no commas or control
 /// characters, no duplicates (ignoring case), at most 100 in all.
@@ -559,6 +568,8 @@ impl Default for Settings {
             project_filter: None,
             labels: vec![],
             project_order: vec![],
+            pet: false,
+            pet_stays: true,
         }
     }
 }

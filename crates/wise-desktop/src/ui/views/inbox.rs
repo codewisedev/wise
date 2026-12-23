@@ -32,6 +32,11 @@ struct Look {
     level: Tone,
 }
 
+/// How good or bad the news in a notice is.
+pub(crate) fn level(text: &str) -> Tone {
+    look(text).level
+}
+
 /// Matched on the fixed wording Wise writes, never on the error text or names inside it.
 fn look(text: &str) -> Look {
     const PROBLEM: (&str, Tone) = ("reported a problem", Tone::Bad);

@@ -4,6 +4,7 @@ mod avatar;
 mod boards;
 mod docs;
 mod gates_view;
+mod pet;
 mod sessions;
 mod tray;
 mod ui;
@@ -93,9 +94,15 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     if args.iter().any(|a| a == "--help") {
         println!(
-            "Wise — local Rust agent workspace\n\ncargo run -p wise-desktop\nWISE_DATA_DIR=/path/to/data wise\nwise --restore-backup /path/to/backup.db\nwise --smoke-test (temporary UI verification; exits automatically)\n\nBackups include a .attachments sibling directory. Restore requires a new data directory."
+            "Wise — local Rust agent workspace\n\ncargo run -p wise-desktop\nWISE_DATA_DIR=/path/to/data wise\nwise --restore-backup /path/to/backup.db\nwise --smoke-test (temporary UI verification; exits automatically)\nwise --pet /path/to/pet.json (started by Wise itself: the robot on the desktop)\n\nBackups include a .attachments sibling directory. Restore requires a new data directory."
         );
         return Ok(());
+    }
+    // The pet is a second process of this program; it must not touch the data directory, which the
+    // main window holds.
+    if let Some(position) = args.iter().position(|a| a == "--pet") {
+        let file = args.get(position + 1).ok_or("Missing pet file")?;
+        return Ok(pet::run(PathBuf::from(file))?);
     }
     let root = wise_runtime::data_directory()?;
     if let Some(position) = args.iter().position(|a| a == "--restore-backup") {
@@ -460,6 +467,7 @@ struct Wise {
     drag_origin: Option<Point>,
     drag_moved: bool,
     quitting: bool,
+    pet: pet::Watch,
     window: Option<window::Id>,
     /// Logical window width; the dock sizes its buttons from it.
     win_width: f32,
@@ -616,6 +624,10 @@ enum Message {
     /// The colour theme, and whether it is a dark one.
     Appearance(ColorTheme, bool),
     Notifications(bool),
+    /// The desktop pet: on or off, staying when idle, and back to its corner.
+    Pet(bool),
+    PetStays(bool),
+    PetHome,
     Backup,
     Quit,
     QuitDone(std::result::Result<(), String>),
@@ -735,6 +747,7 @@ impl Wise {
                 drag_origin: None,
                 drag_moved: false,
                 quitting: false,
+                pet: pet::Watch::default(),
                 window: None,
                 win_width: 1360.0,
             },
@@ -946,16 +959,12 @@ impl Wise {
                     }
                 }
                 match self.tray.action.swap(0, Ordering::SeqCst) {
-                    1 => {
-                        if let Some(id) = self.window {
-                            return Task::batch([
-                                window::set_mode(id, window::Mode::Windowed),
-                                window::gain_focus(id),
-                            ]);
-                        }
-                    }
+                    1 => return self.show_window(),
                     2 => return self.update(Message::Quit),
                     _ => {}
+                }
+                if let Some(task) = self.pet_tick() {
+                    return task;
                 }
                 if !self.polling && !self.quitting {
                     self.polling = true;
@@ -2229,6 +2238,17 @@ impl Wise {
                 settings.notifications = enabled;
                 return self.apply(Command::SaveSettings(settings));
             }
+            Message::Pet(enabled) => {
+                let mut settings = self.snapshot.settings.clone();
+                settings.pet = enabled;
+                return self.apply(Command::SaveSettings(settings));
+            }
+            Message::PetStays(enabled) => {
+                let mut settings = self.snapshot.settings.clone();
+                settings.pet_stays = enabled;
+                return self.apply(Command::SaveSettings(settings));
+            }
+            Message::PetHome => self.pet_home(),
             Message::Backup => {
                 return self.apply(Command::Backup(PathBuf::from(&self.form.backup)));
             }
@@ -2256,7 +2276,10 @@ impl Wise {
                 }
             }
             Message::QuitDone(result) => match result {
-                Ok(()) => return iced::exit(),
+                Ok(()) => {
+                    self.pet.host.stop();
+                    return iced::exit();
+                }
                 Err(e) => {
                     self.error = e;
                     self.quitting = false;
@@ -2423,6 +2446,21 @@ impl Wise {
             .collect()
     }
     /// Active runs or enabled schedules are the only reasons to keep running after the window closes.
+    /// Brings the main window back from the tray or from behind other windows.
+    fn show_window(&self) -> Task<Message> {
+        self.window.map_or_else(Task::none, |id| {
+            Task::batch([
+                window::set_mode(id, window::Mode::Windowed),
+                window::gain_focus(id),
+                // Wayland does not let an app take the focus; ask the desktop to point at it.
+                if native_wayland() {
+                    window::request_user_attention(id, Some(window::UserAttention::Informational))
+                } else {
+                    Task::none()
+                },
+            ])
+        })
+    }
     fn has_background_work(&self) -> bool {
         self.snapshot
             .runs
