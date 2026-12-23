@@ -217,6 +217,9 @@ pub struct Issue {
     pub labels: Vec<String>,
     pub agent_id: Option<Uuid>,
     pub due_at: Option<DateTime<Utc>>,
+    /// When to alert the user about this task; cleared once the reminder has fired.
+    #[serde(default)]
+    pub remind_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     /// Order inside its board lane, ascending. Old issues load as 0 and fall back to their number.
     #[serde(default)]
@@ -231,6 +234,9 @@ pub struct Issue {
     /// and a frontend). Empty means the project's default; a nil id means no folder (scratch).
     #[serde(default)]
     pub resource_ids: Vec<Uuid>,
+    /// Written on the Schedules page: it only feeds its schedule and stays off the board and lists.
+    #[serde(default)]
+    pub scheduled: bool,
 }
 
 /// What changes when `id` is dropped into lane `status` just before `before` (or last when `None`):
@@ -318,6 +324,14 @@ pub struct Capabilities {
     pub steering: bool,
     pub usage: bool,
 }
+/// The picture an agent is shown with: a built-in character on a colour.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Avatar {
+    /// Empty shows the agent's initials instead.
+    pub character: String,
+    /// `#rrggbb`.
+    pub color: String,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Agent {
     pub id: Uuid,
@@ -340,7 +354,22 @@ pub struct Agent {
     /// skips user-level plugins, hooks and global instructions (about a fifth of the input tokens).
     #[serde(default)]
     pub lean_context: bool,
+    #[serde(default)]
+    pub avatar: Avatar,
     pub skill_ids: Vec<Uuid>,
+}
+impl Agent {
+    /// The program to start. A known service decides it: only a full path (a particular install)
+    /// overrides it, so a stray word such as the agent's own name is ignored. Custom and ACP
+    /// agents name their own program.
+    pub fn program(&self) -> &str {
+        let typed = self.executable.trim();
+        match self.provider.executable() {
+            "" => typed,
+            _ if std::path::Path::new(typed).is_absolute() => typed,
+            known => known,
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunState {
@@ -465,6 +494,9 @@ pub struct Notice {
     pub text: String,
     pub read: bool,
     pub at: DateTime<Utc>,
+    /// The task this is about, when it is about one.
+    #[serde(default)]
+    pub issue_id: Option<Uuid>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
@@ -561,6 +593,12 @@ pub enum Command {
         color: String,
     },
     /// Moves a project one place up or down in the list.
+    /// Changes a project's title and description; everything else stays.
+    UpdateProject {
+        project_id: Uuid,
+        name: String,
+        description: String,
+    },
     MoveProject {
         project_id: Uuid,
         up: bool,
@@ -585,6 +623,12 @@ pub enum Command {
         description: String,
         labels: Vec<String>,
         due_at: Option<DateTime<Utc>>,
+        remind_at: Option<DateTime<Utc>>,
+    },
+    /// Sets or clears a task's reminder. `SaveIssue` never changes it.
+    SetReminder {
+        issue_id: Uuid,
+        at: Option<DateTime<Utc>>,
     },
     /// A subtask: its own issue in the parent's project, linked to the parent.
     CreateSubtask {
@@ -593,6 +637,14 @@ pub enum Command {
         description: String,
     },
     SaveIssue(Issue),
+    /// A new recurring task with its own hidden issue; the first run is one interval from now.
+    CreateSchedule {
+        project_id: Uuid,
+        title: String,
+        description: String,
+        agent_id: Uuid,
+        interval_minutes: u32,
+    },
     SaveAgent(Agent),
     /// Removes an agent, its schedules and its assignments; past runs keep their history.
     DeleteAgent(Uuid),
@@ -743,6 +795,21 @@ mod resource_tests {
 mod place_tests {
     use super::*;
 
+    #[test]
+    fn a_known_service_decides_the_program_unless_a_full_path_is_given() {
+        let mut agent: Agent = serde_json::from_value(serde_json::json!({
+            "id": Uuid::nil(), "name": "Planner", "provider": "Codex",
+            "executable": "planner", "arguments": [], "model": "", "skill_ids": []
+        }))
+        .unwrap();
+        assert_eq!(agent.program(), "codex");
+        agent.executable = "/opt/codex".into();
+        assert_eq!(agent.program(), "/opt/codex");
+        agent.provider = Provider::Custom;
+        agent.executable = "my-cli".into();
+        assert_eq!(agent.program(), "my-cli");
+    }
+
     fn issue(number: u64, status: Status, position: f64) -> Issue {
         Issue {
             id: Uuid::new_v4(),
@@ -754,9 +821,11 @@ mod place_tests {
             labels: vec![],
             agent_id: None,
             due_at: None,
+            remind_at: None,
             created_at: Utc::now(),
             position,
             external: None,
+            scheduled: false,
             parent_id: None,
             resource_ids: vec![],
         }

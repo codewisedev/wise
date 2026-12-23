@@ -23,15 +23,15 @@ fn c(hex: u32) -> Color {
 }
 
 const DARK: Tokens = Tokens {
-    canvas: rgb(0x090c10),
-    raised: rgb(0x161b22),
-    hover: rgb(0x1c2128),
-    active: rgb(0x212830),
-    border: rgb(0x30363d),
-    border_soft: rgb(0x21262d),
-    muted: rgb(0x8b949e),
-    accent: rgb(0x4c8dff),
-    danger_wash: rgb(0x3b1d1f),
+    canvas: rgb(0x000000),
+    raised: rgb(0x141414),
+    hover: rgb(0x1a1a1a),
+    active: rgb(0x222222),
+    border: rgb(0x2e2e2e),
+    border_soft: rgb(0x262626),
+    muted: rgb(0x8a8a8a),
+    accent: rgb(0x3375ff),
+    danger_wash: rgb(0x2a1213),
 };
 const LIGHT: Tokens = Tokens {
     canvas: rgb(0xf6f8fa),
@@ -68,12 +68,12 @@ pub(crate) fn build(dark: bool) -> Theme {
         Theme::custom(
             "Wise Dark".to_string(),
             Palette {
-                background: c(0x0d1117),
-                text: c(0xe6edf3),
-                primary: c(0x4c8dff),
-                success: c(0x3fb950),
-                warning: c(0xd29922),
-                danger: c(0xf85149),
+                background: c(0x090909),
+                text: c(0xededed),
+                primary: c(0x3375ff),
+                success: c(0x22c55e),
+                warning: c(0xf59e0b),
+                danger: c(0xef4444),
             },
         )
     } else {

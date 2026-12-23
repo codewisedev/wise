@@ -83,6 +83,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 project_id: project,
                 title: title.into(),
                 description: description.into(),
+                remind_at: None,
                 due_at: None,
                 labels: vec![],
             })

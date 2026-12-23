@@ -5,12 +5,15 @@ use super::{
     BOLD, Choice, Message, Page, Tone, Wise, card, muted_text, outline, picker_menu, picker_style,
     tone,
 };
-use crate::ui::components::{group_box, input_style, primary};
+use crate::ui::components::{
+    ICON_FONT, group_box, hex_color, horizontal_rule, icon, input_style, modal_style, primary,
+};
+use crate::ui::theme::tokens;
 use iced::{
-    Element,
+    Element, Theme,
     Length::Fill,
     Task,
-    widget::{button, column, container, pick_list, row, text, text_input, toggler},
+    widget::{button, column, container, pick_list, row, text, text_input, toggler, tooltip},
 };
 use uuid::Uuid;
 use wise_domain::{BoardConnection, BoardKind, Command, SyncCounts};
@@ -22,6 +25,8 @@ use wise_runtime::{
 /// Width shared by the form's Create/Save and Cancel buttons.
 const FORM_BUTTON: f32 = 130.0;
 const DEFAULT_TIME: &str = "09:00";
+/// Width of one sync card and of the route preview in the form.
+const CARD_WIDTH: f32 = 360.0;
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -37,6 +42,8 @@ pub enum Msg {
     CloseForm,
     /// Start a new sync for the first project that has none for this board.
     NewSync(BoardKind),
+    /// Turn one saved sync's daily run on or off, straight from its card.
+    Toggle(BoardKind, Uuid),
     /// Sync or remove one project's connection from the list.
     SyncProject(BoardKind, Uuid),
     RemoveProject(BoardKind, Uuid),
@@ -70,7 +77,8 @@ pub struct Side {
     /// The credentials were verified against the service during this run.
     checked: bool,
     connecting: bool,
-    syncing: bool,
+    /// The project whose sync is running now.
+    syncing: Option<Uuid>,
     key: String,
     token: String,
     project: Option<Uuid>,
@@ -96,6 +104,11 @@ fn pref_key(kind: BoardKind) -> &'static str {
 }
 
 impl State {
+    #[cfg(test)]
+    pub fn form_enabled(&self, kind: BoardKind) -> bool {
+        self.sides[index(kind)].enabled
+    }
+
     /// Starts from what the last run remembered, so a connected board does not flash "Not
     /// connected" while its credentials are re-checked.
     pub fn remembered(prefs: &ServicePrefs) -> Self {
@@ -351,6 +364,26 @@ impl Wise {
                 self.load_draft(kind, Some(project));
                 return self.boards_update(Msg::SyncNow(kind));
             }
+            Msg::Toggle(kind, project) => {
+                // `apply` drops commands while another is saving; leave the form alone then.
+                if self.busy {
+                    return Task::none();
+                }
+                let saved = self
+                    .snapshot
+                    .boards
+                    .iter()
+                    .find(|b| b.kind == kind && b.project_id == project);
+                if let Some(mut board) = saved.cloned() {
+                    board.enabled = !board.enabled;
+                    let side = self.side_mut(kind);
+                    // Keep an open form in step, or its Save would undo the switch.
+                    if side.project == Some(project) {
+                        side.enabled = board.enabled;
+                    }
+                    return self.apply(Command::SaveBoard(board));
+                }
+            }
             Msg::Edit(kind, project) => {
                 self.load_draft(kind, Some(project));
                 self.boards.editing = Some(kind);
@@ -390,15 +423,16 @@ impl Wise {
                 return self.apply(Command::SaveBoard(board));
             }
             Msg::SyncNow(kind) => {
-                let Some(id) = self.saved_board(kind).map(|b| b.id) else {
+                let Some((id, project)) = self.saved_board(kind).map(|b| (b.id, b.project_id))
+                else {
                     self.error = "Save the connection first, then sync.".into();
                     return Task::none();
                 };
                 let side = self.side_mut(kind);
-                if side.syncing {
+                if side.syncing.is_some() {
                     return Task::none();
                 }
-                side.syncing = true;
+                side.syncing = Some(project);
                 self.error.clear();
                 let engine = self.engine.clone();
                 return Task::perform(
@@ -407,7 +441,7 @@ impl Wise {
                 );
             }
             Msg::Synced(kind, result) => {
-                self.side_mut(kind).syncing = false;
+                self.side_mut(kind).syncing = None;
                 match result {
                     Ok(counts) => self.status = format!("{kind} sync: {counts}"),
                     Err(e) => self.error = e,
@@ -525,29 +559,74 @@ impl Wise {
     pub(super) fn boards_page(&self) -> Element<'_, Message> {
         let mut page = column![
             text("Board sync").size(22),
-            text("Pulls only your own tasks into a project's Backlog: tasks assigned to you in ClickUp, cards you are on in Trello. It is one way: Wise never changes ClickUp or Trello.")
+            text("Pulls only your own ClickUp tasks and Trello cards into a project's Backlog. It is one way: Wise never changes the boards, and nothing is deleted.")
                 .size(13)
                 .style(muted_text),
-            text("A task's title and description are replaced only when they change in the board, so your local edits stay until then. Status, order and labels are never touched, and nothing is deleted.")
-                .size(12)
-                .style(muted_text),
-            text("The daily sync runs while Wise is open or in the tray. If Wise was closed at that time you get an Inbox note and can press Sync now.")
+            text("Your title and description edits stay until they change in the board; status, order and labels are never touched. The daily run needs Wise open or in the tray, otherwise you get an Inbox note.")
                 .size(12)
                 .style(muted_text),
         ]
         .spacing(10);
-        page = page.push(self.sync_list());
+        // Above the list, so pressing Edit on any card shows the form without scrolling.
         if let Some(kind) = self.boards.editing {
             page = page.push(self.board_card(kind));
         }
+        page = page.push(self.sync_list());
         iced::widget::scrollable(page.padding([0, 4]))
             .height(Fill)
             .into()
     }
 
-    /// Every saved sync, each with its own Sync now and Remove, and a button to add another.
+    fn project_of(&self, id: Uuid) -> Option<&wise_domain::Project> {
+        self.snapshot.projects.iter().find(|p| p.id == id)
+    }
+
+    /// Board → sync button → project, with the dashes moving while data can flow.
+    fn route<'a>(
+        &self,
+        kind: BoardKind,
+        project: Option<Uuid>,
+        live: bool,
+        sync_now: Option<Message>,
+    ) -> Element<'a, Message> {
+        let project = project.and_then(|id| self.project_of(id));
+        let name = project.map_or_else(|| "No project".to_owned(), |p| p.name.clone());
+        let color = project.map_or_else(|| "#8a8a8a".to_owned(), |p| p.color.clone());
+        let brand = match kind {
+            BoardKind::ClickUp => "#7b68ee",
+            BoardKind::Trello => "#0079bf",
+        };
+        let tick = live.then_some(self.ticks);
+        let middle = button(
+            container(
+                text(icon::SYNC.to_string())
+                    .font(ICON_FONT)
+                    .size(15),
+            )
+            .center(Fill),
+        )
+        .on_press_maybe(sync_now)
+        .width(34)
+        .height(34)
+        .padding(0)
+        .style(round);
+        let tip = container(text("Sync now").size(12))
+            .padding([4, 10])
+            .style(modal_style);
+        row![
+            service(kind.to_string(), brand.to_owned()),
+            link(tick),
+            container(tooltip(middle, tip, tooltip::Position::Top).gap(6)).padding([11, 0]),
+            link(tick),
+            service(name, color),
+        ]
+        .spacing(6)
+        .into()
+    }
+
+    /// One card per saved sync, and a button to add another.
     fn sync_list(&self) -> Element<'_, Message> {
-        let mut list = column![text("Your board syncs").size(17).font(BOLD)].spacing(8);
+        let mut list = column![text("Your board syncs").size(17).font(BOLD)].spacing(12);
         if self.snapshot.boards.is_empty() {
             list = list.push(
                 text("None yet. Connect a board in Settings → Services, then create a sync below.")
@@ -555,85 +634,105 @@ impl Wise {
                     .style(muted_text),
             );
         }
+        let mut cards = row![].spacing(14);
         for b in &self.snapshot.boards {
-            let project = self
-                .snapshot
-                .projects
-                .iter()
-                .find(|p| p.id == b.project_id)
-                .map_or("Unknown project", |p| p.name.as_str());
-            let target = if b.scope.is_empty() {
-                "all"
-            } else {
-                side_choice_name(&self.side(b.kind).account, &b.scope)
-            };
-            let when = match (b.daily_minutes, b.next_at.filter(|_| b.enabled)) {
-                (None, _) => "manual".to_owned(),
-                (Some(m), None) => format!("daily {} (off)", format_time(m)),
-                (Some(m), Some(next)) => format!(
-                    "daily {} · next {}",
-                    format_time(m),
-                    next.with_timezone(&chrono::Local).format("%a %b %d, %H:%M")
-                ),
-            };
-            let mut info = column![
-                text(format!("{project}  ←  {} · {target}", b.kind)).size(14),
-                text(when).size(12).style(muted_text),
-            ]
-            .spacing(2);
-            if let Some(last) = &b.last {
-                info = info.push(
-                    tone(
-                        format!(
-                            "Last sync {}: {}",
-                            last.at.with_timezone(&chrono::Local).format("%b %d, %H:%M"),
-                            last.message
-                        ),
-                        if last.ok { Tone::Good } else { Tone::Bad },
-                    )
-                    .size(12),
-                );
-            }
-            let syncing = self.side(b.kind).syncing;
-            list = list.push(
-                container(
-                    row![
-                        info.width(Fill),
-                        button("Edit")
-                            .on_press(Message::Boards(Msg::Edit(b.kind, b.project_id)))
-                            .style(outline),
-                        button(if syncing { "Syncing…" } else { "Sync now" })
-                            .on_press_maybe(
-                                (!syncing)
-                                    .then_some(Message::Boards(Msg::SyncProject(b.kind, b.project_id)))
-                            )
-                            .style(outline),
-                        self.confirm_button(
-                            "Remove",
-                            format!("board-remove-{}", b.id),
-                            Message::Boards(Msg::RemoveProject(b.kind, b.project_id)),
-                        ),
-                    ]
-                    .spacing(8)
-                    .align_y(iced::Center),
-                )
-                .padding(12)
-                .width(Fill)
-                .style(card),
-            );
+            cards = cards.push(self.sync_card(b));
         }
         let mut add = row![].spacing(8);
         for kind in BoardKind::ALL {
             add = add.push(
                 button(text(format!("+ New {kind} sync")))
                     .on_press_maybe(
-                        self.is_connected(kind).then_some(Message::Boards(Msg::NewSync(kind))),
+                        self.is_connected(kind)
+                            .then_some(Message::Boards(Msg::NewSync(kind))),
                     )
                     .padding([8, 16])
                     .style(primary),
             );
         }
-        list.push(add).into()
+        list.push(cards.wrap()).push(add).into()
+    }
+
+    fn sync_card<'a>(&'a self, b: &'a BoardConnection) -> Element<'a, Message> {
+        let (kind, project) = (b.kind, b.project_id);
+        let syncing = self.side(kind).syncing;
+        let scheduled = b.daily_minutes.is_some();
+        let on = scheduled && b.enabled;
+        let header = row![
+            text("Auto-sync").size(15).font(BOLD).width(Fill),
+            toggler(on).on_toggle_maybe(
+                scheduled.then_some(move |_| Message::Boards(Msg::Toggle(kind, project)))
+            ),
+        ]
+        .align_y(iced::Center);
+        let target = match kind {
+            _ if !b.scope.is_empty() => {
+                format!("tasks from {}", side_choice_name(&self.side(kind).account, &b.scope))
+            }
+            BoardKind::ClickUp => "my first workspace's tasks".into(),
+            BoardKind::Trello => "all my cards".into(),
+        };
+        let when = match b.daily_minutes {
+            Some(m) => format!("Every day at {}", format_time(m)),
+            None => "Only when you sync".to_owned(),
+        };
+        let fields = container(column![
+            rule_row("When", when),
+            horizontal_rule(1),
+            rule_row("Then", format!("Add {target} to Backlog")),
+        ])
+        .style(|t: &Theme| container::Style {
+            background: Some(tokens(t).hover.into()),
+            border: iced::border::rounded(14),
+            ..Default::default()
+        });
+        let mut body = column![
+            header,
+            self.route(
+                kind,
+                Some(project),
+                on || syncing == Some(project),
+                syncing
+                    .is_none()
+                    .then_some(Message::Boards(Msg::SyncProject(kind, project))),
+            ),
+            fields,
+        ]
+        .spacing(14);
+        if syncing == Some(project) {
+            body = body.push(text("Syncing…").size(12).style(muted_text));
+        } else if let Some(next) = b.next_at.filter(|_| on) {
+            let next = next.with_timezone(&chrono::Local).format("%a %b %d, %H:%M");
+            body = body.push(text(format!("Next run {next}")).size(12).style(muted_text));
+        }
+        if let Some(last) = &b.last {
+            let at = last.at.with_timezone(&chrono::Local).format("%b %d, %H:%M");
+            body = body.push(
+                tone(
+                    format!("Last sync {at}: {}", last.message),
+                    if last.ok { Tone::Good } else { Tone::Bad },
+                )
+                .size(12),
+            );
+        }
+        body = body.push(
+            row![
+                button(text("Edit"))
+                    .on_press(Message::Boards(Msg::Edit(kind, project)))
+                    .style(outline),
+                self.confirm_button(
+                    "Remove",
+                    format!("board-remove-{}", b.id),
+                    Message::Boards(Msg::RemoveProject(kind, project)),
+                ),
+            ]
+            .spacing(8),
+        );
+        container(body)
+            .padding(16)
+            .width(CARD_WIDTH)
+            .style(sync_style)
+            .into()
     }
 
     fn board_card(&self, kind: BoardKind) -> Element<'_, Message> {
@@ -662,8 +761,11 @@ impl Wise {
                 .spacing(12)
                 .align_y(iced::Center),
             );
-            return container(body).padding(16).width(Fill).style(card).into();
+            return container(body).padding(16).width(Fill).style(sync_style).into();
         }
+        body = body.push(
+            container(self.route(kind, side.project, side.enabled, None)).width(CARD_WIDTH - 32.0),
+        );
         body = body.push(
             text(if self.saved_board(kind).is_some() {
                 "Editing this project's sync. Pick another project to edit or add its own."
@@ -749,8 +851,84 @@ impl Wise {
         ]
         .spacing(10);
         body = body.push(actions);
-        container(body).padding(16).width(Fill).style(card).into()
+        container(body)
+            .padding(16)
+            .width(Fill)
+            .style(sync_style)
+            .into()
     }
+}
+
+fn sync_style(theme: &Theme) -> container::Style {
+    let mut style = card(theme);
+    style.border.radius = 22.0.into();
+    style
+}
+
+/// The round button in the middle of a route.
+fn round(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = outline(theme, status);
+    style.background = Some(tokens(theme).raised.into());
+    if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        style.text_color = theme.palette().primary;
+    }
+    style.border.radius = 17.0.into();
+    style
+}
+
+/// A rounded tile with the service's initial, its name underneath.
+fn service<'a>(name: String, color: String) -> Element<'a, Message> {
+    let initial: String = name.chars().take(1).collect();
+    let tile = container(text(initial).size(24).font(BOLD))
+        .center_x(56)
+        .center_y(56)
+        .style(move |_: &Theme| container::Style {
+            background: Some(hex_color(&color).into()),
+            text_color: Some(iced::Color::WHITE),
+            border: iced::border::rounded(17),
+            ..Default::default()
+        });
+    column![tile, text(name).size(12).style(muted_text).center()]
+        .spacing(8)
+        .width(80)
+        .align_x(iced::Center)
+        .into()
+}
+
+/// A dashed line; when `tick` is set, one bright dash walks along it.
+fn link<'a>(tick: Option<u32>) -> Element<'a, Message> {
+    let mut dashes = row![].spacing(3);
+    for dash in 0..4u32 {
+        dashes = dashes.push(
+            container(iced::widget::Space::new())
+                .width(Fill)
+                .height(2)
+                .style(move |t: &Theme| {
+                    let k = tokens(t);
+                    let color = match tick {
+                        None => k.border,
+                        Some(tick) if tick % 4 == dash => k.accent,
+                        Some(_) => k.accent.scale_alpha(0.3),
+                    };
+                    container::Style {
+                        background: Some(color.into()),
+                        ..Default::default()
+                    }
+                }),
+        );
+    }
+    container(dashes).width(Fill).padding([27, 0]).into()
+}
+
+/// One "When" or "Then" line of a sync card.
+fn rule_row<'a>(label: &'a str, value: String) -> Element<'a, Message> {
+    row![
+        text(label).size(12).width(50).style(muted_text),
+        text(value).size(13).width(Fill).align_x(iced::Right),
+    ]
+    .spacing(8)
+    .padding([10, 13])
+    .into()
 }
 
 /// The name of a workspace or board id, falling back to the id itself.

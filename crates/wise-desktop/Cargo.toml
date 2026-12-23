@@ -15,7 +15,7 @@ serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 tokio.workspace = true
-iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "x11", "wayland", "tokio", "markdown", "highlighter"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "x11", "wayland", "tokio", "markdown", "highlighter", "image-without-codecs"] }
 iced_term = "0.8"
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 

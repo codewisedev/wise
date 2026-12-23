@@ -6,6 +6,8 @@ use iced::widget::{column, row};
 impl Wise {
     pub(crate) fn runs(&self) -> Element<'_, Message> {
         let mut list = column![text("Execution history").size(18)].spacing(10);
+        // Workflows and single agents share one list, newest first.
+        let mut cards = Vec::new();
         if let Some(run) = &self.wf.run {
             let (done, total) = (
                 run.record
@@ -16,23 +18,26 @@ impl Wise {
                 run.record.states.len(),
             );
             let live = run.record.state == wise_domain::WorkflowRunState::Running;
-            list = list.push(history_card(
-                match run.record.state {
-                    wise_domain::WorkflowRunState::Completed => "✓",
-                    wise_domain::WorkflowRunState::Failed => "✕",
-                    _ if live => "●",
-                    _ => "○",
-                },
-                match run.record.state {
-                    wise_domain::WorkflowRunState::Completed => Tone::Good,
-                    wise_domain::WorkflowRunState::Failed => Tone::Bad,
-                    _ if live => Tone::Warn,
-                    _ => Tone::Neutral,
-                },
-                format!("Workflow · {}", run.record.workflow.name),
-                format!("{done} of {total} steps"),
-                self.wf.history.is_none() && self.show_workflow,
-                Message::ShowWorkflowRun,
+            cards.push((
+                run.record.started_at,
+                history_card(
+                    match run.record.state {
+                        wise_domain::WorkflowRunState::Completed => "✓",
+                        wise_domain::WorkflowRunState::Failed => "✕",
+                        _ if live => "●",
+                        _ => "○",
+                    },
+                    match run.record.state {
+                        wise_domain::WorkflowRunState::Completed => Tone::Good,
+                        wise_domain::WorkflowRunState::Failed => Tone::Bad,
+                        _ if live => Tone::Warn,
+                        _ => Tone::Neutral,
+                    },
+                    format!("Workflow · {}", run.record.workflow.name),
+                    format!("{done} of {total} steps"),
+                    self.wf.history.is_none() && self.show_workflow,
+                    Message::ShowWorkflowRun,
+                ),
             ));
         }
         // Earlier workflow runs, newest first: each opens read-only with its steps.
@@ -61,18 +66,21 @@ impl Wise {
                 wise_domain::WorkflowRunState::Running => ("●", Tone::Warn),
                 _ => ("○", Tone::Neutral),
             };
-            list = list.push(history_card(
-                mark,
-                level,
-                format!("Workflow · {}", record.workflow.name),
-                format!(
-                    "{:?} · {done} of {} steps\n{}",
-                    record.state,
-                    record.states.len(),
-                    record.started_at.format("%b %d %H:%M")
+            cards.push((
+                record.started_at,
+                history_card(
+                    mark,
+                    level,
+                    format!("Workflow · {}", record.workflow.name),
+                    format!(
+                        "{:?} · {done} of {} steps\n{}",
+                        record.state,
+                        record.states.len(),
+                        record.started_at.format("%b %d %H:%M")
+                    ),
+                    open,
+                    Message::Workflow(workflows::Msg::OpenHistory(record.id)),
                 ),
-                open,
-                Message::Workflow(workflows::Msg::OpenHistory(record.id)),
             ));
         }
         if self.snapshot.runs.is_empty() && self.snapshot.workflow_runs.is_empty() {
@@ -88,21 +96,29 @@ impl Wise {
                 .unwrap_or("Issue");
             let live = self.sessions.get(run.id).is_some_and(|s| !s.ended);
             // Highlighted like an open workflow entry, but not while a workflow is on screen.
-            let selected = Some(run.id) == self.run && !self.show_workflow && self.wf.history.is_none();
+            let selected =
+                Some(run.id) == self.run && !self.show_workflow && self.wf.history.is_none();
             let (mark, level) = match run.state {
                 RunState::Completed => ("✓", Tone::Good),
                 RunState::Failed => ("✕", Tone::Bad),
                 RunState::Running | RunState::Queued => ("●", Tone::Warn),
                 _ => ("○", Tone::Neutral),
             };
-            list = list.push(history_card(
-                if live { "●" } else { mark },
-                if live { Tone::Warn } else { level },
-                title.to_owned(),
-                format!("{:?} · {}", run.state, run.started_at.format("%b %d %H:%M")),
-                selected,
-                Message::SelectRun(run.id),
+            cards.push((
+                run.started_at,
+                history_card(
+                    if live { "●" } else { mark },
+                    if live { Tone::Warn } else { level },
+                    title.to_owned(),
+                    format!("{:?} · {}", run.state, run.started_at.format("%b %d %H:%M")),
+                    selected,
+                    Message::SelectRun(run.id),
+                ),
             ));
+        }
+        cards.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        for (_, card) in cards {
+            list = list.push(card);
         }
         // Every layout below puts this list in a scrollbar, so the gap is made once, here.
         let list = list.padding(iced::Padding {
@@ -126,19 +142,25 @@ impl Wise {
         {
             let mut options = row![].spacing(8);
             for option in &request.options {
-                options = options.push(button(text(&option.name)).on_press(Message::Execute(
-                    Command::ResolvePermission {
-                        id: request.id,
-                        option: Some(option.id.clone()),
-                    },
-                )).padding([8, 16]).style(primary));
+                options = options.push(
+                    button(text(&option.name))
+                        .on_press(Message::Execute(Command::ResolvePermission {
+                            id: request.id,
+                            option: Some(option.id.clone()),
+                        }))
+                        .padding([8, 16])
+                        .style(primary),
+                );
             }
-            options = options.push(button("Dismiss").on_press(Message::Execute(
-                Command::ResolvePermission {
-                    id: request.id,
-                    option: None,
-                },
-            )).padding([8, 16]).style(destructive));
+            options = options.push(
+                button("Dismiss")
+                    .on_press(Message::Execute(Command::ResolvePermission {
+                        id: request.id,
+                        option: None,
+                    }))
+                    .padding([8, 16])
+                    .style(destructive),
+            );
             detail = detail.push(
                 container(
                     column![
@@ -183,15 +205,28 @@ impl Wise {
                 && self.sessions.get(run.id).is_none();
             let folder = run.workdir.clone().unwrap_or_else(|| run.worktree.clone());
             let mut actions = row![
-                button("Refresh diff").on_press(Message::Diff).padding([8, 16]).style(secondary),
-                button("Copy output").on_press(Message::CopyTranscript).padding([8, 16]).style(secondary),
-                button("Open in VS Code").on_press(Message::OpenEditor(folder)).padding([8, 16]).style(secondary),
+                button("Refresh diff")
+                    .on_press(Message::Diff)
+                    .padding([8, 16])
+                    .style(secondary),
+                button("Copy output")
+                    .on_press(Message::CopyTranscript)
+                    .padding([8, 16])
+                    .style(secondary),
+                button("Open in VS Code")
+                    .on_press(Message::OpenEditor(folder))
+                    .padding([8, 16])
+                    .style(secondary),
             ]
             .spacing(8);
             if run.state.terminal() {
                 if reopenable {
-                    actions =
-                        actions.push(button("Reopen chat").on_press(Message::ReopenChat(run.id)).padding([8, 16]).style(primary));
+                    actions = actions.push(
+                        button("Reopen chat")
+                            .on_press(Message::ReopenChat(run.id))
+                            .padding([8, 16])
+                            .style(primary),
+                    );
                 }
                 actions = actions.push(
                     button(if run.in_place {
@@ -199,28 +234,37 @@ impl Wise {
                     } else {
                         "Retry in a new copy"
                     })
-                    .on_press(Message::Execute(Command::RetryRun(run.id))).padding([8, 16]).style(secondary),
+                    .on_press(Message::Execute(Command::RetryRun(run.id)))
+                    .padding([8, 16])
+                    .style(secondary),
                 );
                 if run.session_id.is_some() && !reopenable {
-                    actions = actions.push(button("Resume").on_press(Message::Execute(
-                        Command::ResumeRun {
-                            run_id: run.id,
-                            prompt: self.prompt.clone(),
-                        },
-                    )).padding([8, 16]).style(secondary));
+                    actions = actions.push(
+                        button("Resume")
+                            .on_press(Message::Execute(Command::ResumeRun {
+                                run_id: run.id,
+                                prompt: self.prompt.clone(),
+                            }))
+                            .padding([8, 16])
+                            .style(secondary),
+                    );
                 }
             } else {
-                actions = actions
-                    .push(button("Cancel").on_press(Message::Execute(Command::CancelRun(run.id))).padding([8, 16]).style(destructive));
+                actions = actions.push(
+                    button("Cancel")
+                        .on_press(Message::Execute(Command::CancelRun(run.id)))
+                        .padding([8, 16])
+                        .style(destructive),
+                );
             }
             detail = detail
                 .push(
                     row![
                         tone(format!("● {:?}", run.state), run_tone(run.state)).size(12),
-                        text(format!(
-                            "{} input / {} output tokens",
-                            run.input_tokens, run.output_tokens
-                        ))
+                        text(match self.tokens_of(run) {
+                            (0, 0) => "No token usage logged".to_owned(),
+                            (input, output) => format!("{input} input / {output} output tokens"),
+                        })
                         .size(12)
                     ]
                     .spacing(10),
@@ -250,8 +294,14 @@ impl Wise {
         }
         detail = detail.push(
             row![
-                button("Older events").on_press(Message::OlderEvents).padding([8, 16]).style(secondary),
-                button("Latest").on_press(Message::LatestEvents).padding([8, 16]).style(secondary),
+                button("Older events")
+                    .on_press(Message::OlderEvents)
+                    .padding([8, 16])
+                    .style(secondary),
+                button("Latest")
+                    .on_press(Message::LatestEvents)
+                    .padding([8, 16])
+                    .style(secondary),
                 checkbox(self.markdown)
                     .label("Render Markdown")
                     .on_toggle(Message::Markdown)
@@ -268,7 +318,8 @@ impl Wise {
                 text_editor(&self.transcript)
                     .on_action(Message::Transcript)
                     .font(iced::Font::MONOSPACE)
-                    .height(240).style(editor_style),
+                    .height(240)
+                    .style(editor_style),
             );
         }
         detail = detail.push(self.diff_view());
@@ -342,7 +393,8 @@ impl Wise {
                 )
                 .on_action(Message::AgentPrompt)
                 .height(PROMPT_HEIGHT)
-                .style(editor_style).into()
+                .style(editor_style)
+                .into()
         };
         column![
             row![

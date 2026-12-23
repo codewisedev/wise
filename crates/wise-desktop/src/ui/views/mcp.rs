@@ -48,7 +48,9 @@ impl Wise {
                 } else {
                     "Add server"
                 })
-                .on_press_maybe(ready.then_some(Message::AddMcp)).padding([8, 16]).style(primary),
+                .on_press_maybe(ready.then_some(Message::AddMcp))
+                .padding([8, 16])
+                .style(primary),
             ]
             .spacing(8),
         ]
@@ -88,7 +90,8 @@ impl Wise {
         ]
         .spacing(12);
         let shown = |s: &&McpServer| self.mcp_filter.is_none_or(|p| s.provider == p);
-        for server in self.mcp.iter().filter(shown) {
+        let all = || self.mcp.iter().chain(self.connectors.iter().flatten());
+        for server in all().filter(shown) {
             let mut title = row![
                 text(&server.name).font(BOLD),
                 text(server.provider.to_string()).size(12).style(muted_text)
@@ -100,11 +103,13 @@ impl Wise {
             }
             let action: Element<'_, Message> = match &server.locked {
                 Some(why) => text(why).size(12).style(muted_text).into(),
-                None => self.confirm_button(
-                    "Remove",
-                    format!("rm:{}:{}", server.provider, server.name),
-                    Message::RemoveMcp(server.provider, server.name.clone()),
-                ),
+                None => self
+                    .confirm_button(
+                        "Remove",
+                        format!("rm:{}:{}", server.provider, server.name),
+                        Message::RemoveMcp(server.provider, server.name.clone()),
+                    )
+                    .into(),
             };
             page = page.push(
                 container(
@@ -128,7 +133,14 @@ impl Wise {
                 .style(card),
             );
         }
-        if !self.mcp.iter().any(|s| shown(&s)) {
+        if self.connectors.is_none() && self.mcp_filter != Some(Provider::Codex) {
+            page = page.push(
+                text("Loading claude.ai connectors…")
+                    .size(12)
+                    .style(muted_text),
+            );
+        }
+        if !all().any(|s| shown(&s)) {
             let note = if !self.manage_loaded.0 {
                 "Loading…".to_owned()
             } else {
@@ -187,7 +199,6 @@ impl Wise {
                 button(label)
                     .on_press_maybe((!self.managing).then_some(message))
                     .style(outline)
-                    .into()
             };
             let detail = format!(
                 "{} · {} MCP server{}",

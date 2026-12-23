@@ -20,7 +20,7 @@ pub fn invocation_in(
     extra: &[String],
     outside_git: bool,
 ) -> Result<Command> {
-    let mut command = Command::new(&agent.executable);
+    let mut command = Command::new(agent.program());
     match agent.provider {
         Provider::Codex => {
             command.args(["--sandbox", "workspace-write"]);
@@ -224,6 +224,7 @@ mod tests {
             service_skills: vec![],
             mcp_servers: vec![],
             lean_context: false,
+            avatar: Default::default(),
             skill_ids: vec![],
         };
         let cmd = invocation(&agent, None).unwrap();
@@ -249,6 +250,7 @@ mod tests {
             service_skills: vec![],
             mcp_servers: vec![],
             lean_context: false,
+            avatar: Default::default(),
             skill_ids: vec![],
         };
         let args = |agent: &Agent| -> Vec<String> {
@@ -282,6 +284,7 @@ mod tests {
             service_skills: vec![],
             mcp_servers: vec![],
             lean_context: false,
+            avatar: Default::default(),
             skill_ids: vec![],
         };
         let lean = |agent: &Agent| {

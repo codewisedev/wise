@@ -1,8 +1,73 @@
 //! The issues view.
 use crate::ui::components::*;
-use crate::ui::theme::{RADIUS_LG, tokens};
+use crate::ui::theme::tokens;
 use crate::*;
+use chrono::{Local, NaiveDateTime, TimeZone, Timelike};
 use iced::widget::{column, row};
+
+/// What the reminder picker currently shows.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Pick {
+    /// First day of the month on screen.
+    pub(crate) month: chrono::NaiveDate,
+    pub(crate) day: chrono::NaiveDate,
+    /// 1 to 12.
+    pub(crate) hour: u32,
+    pub(crate) minute: u32,
+    pub(crate) pm: bool,
+}
+
+impl Pick {
+    pub(crate) fn at_time(at: NaiveDateTime) -> Self {
+        let (pm, hour) = at.hour12();
+        Self {
+            month: first_of_month(at.date()),
+            day: at.date(),
+            hour,
+            minute: at.minute(),
+            pm,
+        }
+    }
+    /// The 24-hour clock time.
+    pub(crate) fn time_of_day(self) -> (u32, u32) {
+        (self.hour % 12 + if self.pm { 12 } else { 0 }, self.minute)
+    }
+    fn at(self) -> Option<DateTime<Utc>> {
+        let (hour, minute) = self.time_of_day();
+        self.day.and_hms_opt(hour, minute, 0).and_then(from_local)
+    }
+}
+
+fn picker_card(theme: &Theme) -> container::Style {
+    let mut style = card(theme);
+    style.background = Some(tokens(theme).raised.into());
+    style.border.radius = 20.0.into();
+    style
+}
+
+/// A round day: filled when chosen, ringed when it is today.
+fn day_style(theme: &Theme, status: button::Status, on: bool, today: bool) -> button::Style {
+    let k = tokens(theme);
+    let accent = k.accent;
+    button::Style {
+        background: match status {
+            _ if on => Some(accent.into()),
+            button::Status::Hovered => Some(k.hover.into()),
+            _ => None,
+        },
+        text_color: match status {
+            _ if on => Color::WHITE,
+            button::Status::Disabled => k.muted.scale_alpha(0.5),
+            _ => theme.palette().text,
+        },
+        border: iced::Border {
+            color: if today { accent } else { Color::TRANSPARENT },
+            width: 1.0,
+            radius: 18.0.into(),
+        },
+        ..Default::default()
+    }
+}
 
 impl Wise {
     /// "Work in" for a task: tick every folder it works in (a full-stack task takes a backend
@@ -55,150 +120,6 @@ impl Wise {
         };
         list.push(text(note).size(12).style(muted_text)).into()
     }
-    /// "Work in" picker with a line saying what that choice means for the run.
-    pub(crate) fn place_picker(&self, project: Uuid) -> Element<'_, Message> {
-        let choices = self.place_choices(project);
-        let chosen = self.place_for(project);
-        let selected = choices.iter().find(|c| c.id == chosen).cloned();
-        let others = self
-            .snapshot
-            .projects
-            .iter()
-            .find(|p| p.id == project)
-            .map_or(0, |p| {
-                p.resources
-                    .iter()
-                    .filter(|r| r.kind != ResourceKind::Folder)
-                    .count()
-            });
-        let mut note = match selected.as_ref().and_then(|c| c.id) {
-            None => "A new empty Git repository, private to this run; its files stay in Wise's data folder.".to_owned(),
-            Some(id) => self
-                .snapshot
-                .projects
-                .iter()
-                .flat_map(|p| &p.resources)
-                .find(|r| r.id == id)
-                .map(|r| {
-                    if git_folder(&r.location) {
-                        "Works in an isolated copy (a Git worktree); your folder is untouched until you merge.".to_owned()
-                    } else {
-                        "Not a Git repository, so the agent edits this folder directly: there is no isolated copy and no diff.".to_owned()
-                    }
-                })
-                .unwrap_or_default(),
-        };
-        if others > 0 {
-            note.push_str(&format!(
-                " {others} other resource(s) (links, documents, remote repositories) are listed to the agent as context."
-            ));
-        }
-        column![
-            row![
-                text("Work in").size(13).width(70),
-                pick_list(choices, selected, Message::RunPlace)
-                    .padding([6, 12])
-                    .style(picker_style)
-                    .menu_style(picker_menu),
-            ]
-            .spacing(10)
-            .align_y(iced::Center),
-            text(note).size(12).style(muted_text),
-        ]
-        .spacing(4)
-        .into()
-    }
-    /// One list row: a tile with the project dot and number, the title over a muted detail line,
-    /// and the status on the right (pressing it moves the issue on).
-    fn issue_row<'a>(&'a self, issue: &'a Issue) -> Element<'a, Message> {
-        let tile = container(
-            column![
-                text("●").size(9).color(self.project_color(issue.project_id)),
-                text(issue.number.to_string()).size(12).font(BOLD),
-            ]
-            .spacing(2)
-            .align_x(iced::Center),
-        )
-        .center_x(44)
-        .center_y(44)
-        .style(|t: &Theme| container::Style {
-            background: Some(tokens(t).hover.into()),
-            border: iced::Border {
-                color: tokens(t).border,
-                width: 1.0,
-                radius: RADIUS_LG.into(),
-            },
-            ..Default::default()
-        });
-        let detail = self
-            .relation_line(issue)
-            .or_else(|| (!issue.labels.is_empty()).then(|| issue.labels.join(" · ")))
-            .or_else(|| issue.description.lines().next().map(str::to_owned))
-            .filter(|line| !line.trim().is_empty());
-        let mut text_col = column![text(&issue.title).size(14).font(BOLD)].spacing(3);
-        if let Some(line) = detail {
-            text_col = text_col.push(
-                text(line)
-                    .size(13)
-                    .style(muted_text)
-                    .wrapping(text::Wrapping::None),
-            );
-        }
-        container(
-            row![
-                button(row![tile, text_col.width(Fill)].spacing(14).align_y(iced::Center))
-                    .on_press(Message::OpenIssue(issue.id))
-                    .padding(0)
-                    .width(Fill)
-                    .style(|t, s| {
-                        let mut style = ghost(t, s);
-                        style.text_color = t.palette().text;
-                        style
-                    }),
-                button(tone(issue.status.to_string(), status_tone(issue.status)).size(12))
-                    .on_press(Message::Advance(issue.id))
-                    .padding([6, 12])
-                    .style(outline),
-            ]
-            .spacing(12)
-            .align_y(iced::Center),
-        )
-        .padding([10, 12])
-        .width(Fill)
-        .style(card)
-        .into()
-    }
-    pub(crate) fn issues(&self) -> Element<'_, Message> {
-        let mut list = column![
-            row![
-                text("All issues").size(20),
-                widget::Space::new().width(Fill),
-                button("New issue").on_press(Message::NewIssue).padding([8, 16]).style(primary)
-            ]
-            .align_y(iced::Center),
-            text_input("Search issues  Ctrl+K", &self.search)
-                .id("search")
-                .on_input(|s| Message::Field("search", s))
-                .padding(8).style(input_style)
-        ]
-        .spacing(10);
-        if self.filtered_issues().is_empty() {
-            list = list.push(text(if self.search.is_empty() {
-                "No issues yet. Use New issue to create one."
-            } else {
-                "No issues match your search. Press Esc to clear it."
-            }));
-        }
-        for issue in self.filtered_issues() {
-            list = list.push(self.issue_row(issue));
-        }
-        scrollable(list.padding(iced::Padding {
-            right: 14.0, // keeps the scrollbar off the rows
-            ..Default::default()
-        }))
-        .height(Fill)
-        .into()
-    }
     /// What the issue modal shows: the selected issue, or the blank new-issue form.
     pub(crate) fn issue_modal_body(&self) -> Element<'_, Message> {
         if self.issue.is_some() {
@@ -216,12 +137,19 @@ impl Wise {
                             .find(|p| Some(p.id) == self.project),
                         Message::IssueProject
                     )
-                    .placeholder("Project").padding([8, 14]).style(picker_style).menu_style(picker_menu),
+                    .placeholder("Project")
+                    .padding([8, 14])
+                    .style(picker_style)
+                    .menu_style(picker_menu),
                     self.field("Title", &self.form.title, "title"),
                     self.description_editor(),
                     self.label_picker(),
                     self.due_picker(),
-                    button("Create issue").on_press(Message::CreateIssue).padding([8, 16]).style(primary),
+                    self.reminder_picker(self.form.remind),
+                    button("Create issue")
+                        .on_press(Message::CreateIssue)
+                        .padding([8, 16])
+                        .style(primary),
                     text("You can attach files once the issue is created.")
                         .size(12)
                         .style(muted_text),
@@ -243,7 +171,8 @@ impl Wise {
             .font(iced::Font::with_name("DejaVu Sans Mono"))
             .on_action(Message::Body)
             .height(130)
-            .style(editor_style).into()
+            .style(editor_style)
+            .into()
     }
     /// Pick from the labels defined in Settings → Board.
     pub(crate) fn label_picker(&self) -> Element<'_, Message> {
@@ -271,7 +200,8 @@ impl Wise {
         let chips = names.into_iter().map(|name| {
             let chip = button(text(name).size(12))
                 .padding([3, 10])
-                .on_press(Message::ToggleLabel(name.clone())).style(primary);
+                .on_press(Message::ToggleLabel(name.clone()))
+                .style(primary);
             if self.form.labels.contains(name) {
                 chip.into()
             } else {
@@ -305,32 +235,115 @@ impl Wise {
         }
         let mut col = column![text("Due date").size(12).style(muted_text), bar].spacing(6);
         if self.cal_open {
-            col = col.push(self.calendar(day));
+            col = col.push(
+                container(self.calendar(
+                    self.cal_month,
+                    day,
+                    None,
+                    Message::CalMonth,
+                    Message::CalPick,
+                ))
+                .padding(12)
+                .style(picker_card),
+            );
         }
         col.into()
     }
-    pub(crate) fn calendar(&self, selected: Option<chrono::NaiveDate>) -> Element<'_, Message> {
-        const CELL: f32 = 36.0;
-        let month = self.cal_month;
-        let today = Utc::now().date_naive();
+    /// Presets and a typed time for the task's one reminder.
+    fn reminder_picker<'a>(&'a self, current: Option<DateTime<Utc>>) -> Element<'a, Message> {
+        let now = Utc::now();
+        let today = Local::now().date_naive();
+        let preset = |label: &'a str, at: Option<DateTime<Utc>>| {
+            button(text(label).size(12))
+                .on_press_maybe(
+                    at.filter(|at| *at > now)
+                        .map(|at| Message::SetReminder(Some(at))),
+                )
+                .padding([5, 10])
+                .style(outline)
+        };
+        let shown = current.map_or("No reminder".to_owned(), |at| {
+            at.with_timezone(&Local)
+                .format("Reminds %a, %b %-d at %H:%M")
+                .to_string()
+        });
+        let mut head = row![text(shown).size(13)].spacing(8).align_y(iced::Center);
+        if current.is_some() {
+            head = head.push(
+                button(text("Clear").size(12))
+                    .on_press(Message::SetReminder(None))
+                    .style(button::text),
+            );
+        }
+        let picker = self.form.picker;
+        let toggle = button(
+            text(if picker.is_some() {
+                "Close picker"
+            } else {
+                "Pick date & time"
+            })
+            .size(12),
+        )
+        .on_press(Message::RemindPicker(match picker {
+            Some(_) => None,
+            None => Some(Pick::at_time(
+                current
+                    .filter(|at| *at > now)
+                    .unwrap_or(now + chrono::Duration::hours(1))
+                    .with_timezone(&Local)
+                    .naive_local(),
+            )),
+        }))
+        .padding([5, 10])
+        .style(outline);
+        column![
+            text("Reminder").size(12).style(muted_text),
+            head,
+            row![
+                preset("In 1 hour", Some(now + chrono::Duration::hours(1))),
+                preset("Tomorrow 9:00", today.succ_opt().and_then(at_nine)),
+                preset("Due day 9:00", self.due_day().and_then(at_nine)),
+                toggle,
+            ]
+            .spacing(8)
+            .wrap(),
+        ]
+        .push(picker.map(|pick| self.date_time_picker(pick)))
+        .spacing(6)
+        .into()
+    }
+    /// A month grid, Sunday first. Days before `min` cannot be picked.
+    fn calendar<'a>(
+        &self,
+        month: chrono::NaiveDate,
+        selected: Option<chrono::NaiveDate>,
+        min: Option<chrono::NaiveDate>,
+        turn: impl Fn(i32) -> Message,
+        pick: impl Fn(chrono::NaiveDate) -> Message,
+    ) -> Element<'a, Message> {
+        const CELL: f32 = 40.0;
+        let today = Local::now().date_naive();
         let total = shift_month(month, 1)
             .signed_duration_since(month)
             .num_days() as u32;
-        let lead = month.weekday().num_days_from_monday();
+        let lead = month.weekday().num_days_from_sunday();
+        let arrow = |glyph, delta| {
+            button(text(glyph).size(18))
+                .on_press(turn(delta))
+                .padding([0, 10])
+                .style(ghost)
+        };
         let nav = row![
-            button(text("‹").size(14))
-                .on_press(Message::CalMonth(-1))
-                .style(button::text),
-            container(text(month.format("%B %Y").to_string()).font(BOLD).size(14))
-                .width(Fill)
-                .center_x(Fill),
-            button(text("›").size(14))
-                .on_press(Message::CalMonth(1))
-                .style(button::text),
+            text(month.format("%B %Y").to_string())
+                .font(BOLD)
+                .size(15)
+                .width(Fill),
+            arrow("‹", -1),
+            arrow("›", 1),
         ]
         .align_y(iced::Center);
-        let weekdays = row(["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map(|d| {
-            container(text(d).size(11).style(muted_text))
+        let weekdays = row(["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"].map(|d| {
+            container(text(d).size(10).font(BOLD).style(muted_text))
                 .width(CELL)
                 .center_x(CELL)
                 .into()
@@ -338,7 +351,7 @@ impl Wise {
         let mut grid = column![].spacing(2);
         let mut cell = 0;
         while cell < lead + total {
-            let mut week = row![].spacing(2);
+            let mut week = row![];
             for _ in 0..7 {
                 let n = cell as i64 - lead as i64 + 1;
                 let day = (n >= 1 && n <= total as i64)
@@ -346,36 +359,133 @@ impl Wise {
                     .flatten();
                 week = week.push(match day {
                     Some(d) => {
+                        let on = Some(d) == selected;
                         let label = text(d.day().to_string())
                             .size(13)
                             .width(Fill)
+                            .height(Fill)
                             .align_x(iced::Center)
-                            .font(if d == today {
+                            .align_y(iced::Center)
+                            .font(if on || d == today {
                                 BOLD
                             } else {
                                 iced::Font::DEFAULT
                             });
-                        let b = button(label)
-                            .width(CELL)
-                            .padding([6, 0])
-                            .on_press(Message::CalPick(d)).style(primary);
-                        let b: Element<'_, Message> = if Some(d) == selected {
-                            b.into()
-                        } else {
-                            b.style(button::text).into()
-                        };
-                        b
+                        Element::from(
+                            button(label)
+                                .width(CELL)
+                                .height(CELL)
+                                .padding(0)
+                                .on_press_maybe(min.is_none_or(|m| d >= m).then(|| pick(d)))
+                                .style(move |t: &Theme, status| {
+                                    day_style(t, status, on, d == today)
+                                }),
+                        )
                     }
-                    None => container(text("")).width(CELL).into(),
+                    None => widget::Space::new().width(CELL).height(CELL).into(),
                 });
                 cell += 1;
             }
             grid = grid.push(week);
         }
-        container(column![nav, weekdays, grid].spacing(6))
-            .padding(10)
-            .width(iced::Length::Shrink)
-            .style(card)
+        column![nav, weekdays, grid]
+            .spacing(8)
+            .width(CELL * 7.0)
+            .into()
+    }
+    /// Calendar, then hour, minute and AM/PM, then the button that keeps the choice.
+    fn date_time_picker<'a>(&self, chosen: Pick) -> Element<'a, Message> {
+        let today = Local::now().date_naive();
+        let change = move |next: Pick| Message::RemindPicker(Some(next));
+        let calendar = self.calendar(
+            chosen.month,
+            Some(chosen.day),
+            Some(today),
+            move |delta| {
+                change(Pick {
+                    month: shift_month(chosen.month, delta),
+                    ..chosen
+                })
+            },
+            move |day| change(Pick { day, ..chosen }),
+        );
+        let digits = |range: std::ops::RangeInclusive<u32>| -> Vec<String> {
+            range.map(|n| format!("{n:02}")).collect()
+        };
+        let hour = pick_list(
+            digits(1..=12),
+            Some(format!("{:02}", chosen.hour)),
+            move |h| {
+                change(Pick {
+                    hour: h.parse().unwrap_or(chosen.hour),
+                    ..chosen
+                })
+            },
+        )
+        .padding([6, 10])
+        .menu_height(220)
+        .style(picker_style)
+        .menu_style(picker_menu);
+        let minute = pick_list(
+            digits(0..=59),
+            Some(format!("{:02}", chosen.minute)),
+            move |m| {
+                change(Pick {
+                    minute: m.parse().unwrap_or(chosen.minute),
+                    ..chosen
+                })
+            },
+        )
+        .padding([6, 10])
+        .menu_height(220)
+        .style(picker_style)
+        .menu_style(picker_menu);
+        let half = |label, pm| {
+            let half = button(text(label).size(12).font(BOLD))
+                .on_press(change(Pick { pm, ..chosen }))
+                .padding([6, 12]);
+            if chosen.pm == pm {
+                half.style(primary)
+            } else {
+                half.style(ghost)
+            }
+        };
+        let time = row![
+            text("Time").size(14).font(BOLD).width(Fill),
+            hour,
+            text(":").size(15),
+            minute,
+            row![half("AM", false), half("PM", true)],
+        ]
+        .spacing(6)
+        .align_y(iced::Center);
+        let at = chosen.at().filter(|at| *at > Utc::now());
+        let mut content = column![
+            calendar,
+            horizontal_rule(1),
+            time,
+            button(
+                text("Set reminder")
+                    .size(13)
+                    .width(Fill)
+                    .align_x(iced::Center)
+            )
+            .on_press_maybe(at.map(|at| Message::SetReminder(Some(at))))
+            .width(Fill)
+            .padding([8, 14])
+            .style(primary),
+        ]
+        .spacing(12);
+        if at.is_none() {
+            content = content.push(
+                text("Pick a time in the future.")
+                    .size(12)
+                    .style(muted_text),
+            );
+        }
+        container(content.width(40.0 * 7.0))
+            .padding(16)
+            .style(picker_card)
             .into()
     }
     /// Above a subtask: the task it belongs to, as its own card that opens that task.
@@ -460,8 +570,12 @@ impl Wise {
                         .on_input(|s| Message::Field("subtask", s))
                         .on_submit(Message::AddSubtask)
                         .padding(10)
-                        .width(Fill).style(input_style),
-                    button("Add").on_press_maybe(ready.then_some(Message::AddSubtask)).padding([8, 16]).style(primary),
+                        .width(Fill)
+                        .style(input_style),
+                    button("Add")
+                        .on_press_maybe(ready.then_some(Message::AddSubtask))
+                        .padding([8, 16])
+                        .style(primary),
                 ]
                 .spacing(8),
             ]
@@ -523,7 +637,9 @@ impl Wise {
                     run.state,
                     &run.id.to_string()[..8]
                 )))
-                .on_press(Message::SelectRun(run.id)).padding([8, 16]).style(primary),
+                .on_press(Message::SelectRun(run.id))
+                .padding([8, 16])
+                .style(primary),
             );
         }
         // The modal around this already scrolls.
@@ -535,7 +651,10 @@ impl Wise {
                         .font(iced::Font::MONOSPACE)
                 )
                 .width(Fill),
-                button(text(format!("{} →", issue.status))).on_press(Message::Advance(issue.id)).padding([8, 16]).style(primary),
+                button("Save issue")
+                    .on_press(Message::SaveIssue)
+                    .padding([8, 16])
+                    .style(primary),
             ]
             .align_y(iced::Center),
             self.parent_card(issue),
@@ -546,16 +665,12 @@ impl Wise {
                     self.description_editor(),
                     self.label_picker(),
                     self.due_picker(),
-                    button("Save issue").on_press(Message::SaveIssue).padding([8, 16]).style(primary),
+                    self.reminder_picker(issue.remind_at),
                 ]
                 .spacing(12)
                 .into()
             ),
             self.subtasks_card(issue),
-            group(
-                "Agent",
-                self.issue_run_controls(issue)
-            ),
             group(
                 "Attachments",
                 column![self.drop_zone(), files].spacing(10).into()
@@ -566,7 +681,10 @@ impl Wise {
                 column![
                     row![
                         self.field("Write a note", &self.form.note, "note"),
-                        button("Add note").on_press(Message::AddComment).padding([8, 16]).style(primary),
+                        button("Add note")
+                            .on_press(Message::AddComment)
+                            .padding([8, 16])
+                            .style(primary),
                     ]
                     .spacing(10),
                     comments,
@@ -574,6 +692,7 @@ impl Wise {
                 .spacing(10)
                 .into()
             ),
+            group("Agent", self.issue_run_controls(issue)),
             group("Activity", runs.into()),
         ]
         .spacing(14)
@@ -583,4 +702,16 @@ impl Wise {
         })
         .into()
     }
+}
+
+/// A local wall-clock time as UTC; `None` for a time skipped by a daylight-saving change.
+fn from_local(at: NaiveDateTime) -> Option<DateTime<Utc>> {
+    Local
+        .from_local_datetime(&at)
+        .earliest()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+fn at_nine(day: chrono::NaiveDate) -> Option<DateTime<Utc>> {
+    day.and_hms_opt(9, 0, 0).and_then(from_local)
 }

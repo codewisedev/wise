@@ -78,10 +78,114 @@ pub(crate) fn node_style(selected: bool) -> impl Fn(&Theme, button::Status) -> b
     }
 }
 
-fn connector<'a>() -> Element<'a, Message> {
-    container(text("│\n▼").size(11).style(muted_text).center())
-        .center_x(Fill)
+/// The pipeline node card. The border says which step is picked; the wash says the run is
+/// waiting for the user there.
+fn step_style(selected: bool, waiting: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let mut style = node_style(selected)(theme, status);
+        let k = tokens(theme);
+        if !selected {
+            style.border.color = k.border_soft;
+        }
+        if waiting && status == button::Status::Active {
+            style.background = Some(k.accent.scale_alpha(0.14).into());
+        }
+        style.border.radius = 14.0.into();
+        style
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Link {
+    Idle,
+    Done,
+    /// Leads into the step being worked on; the number picks the lit dash.
+    Flowing(u32),
+}
+
+/// A cancelled or interrupted run has no live step, whatever its saved states say.
+fn halted(record: &WorkflowRun) -> bool {
+    matches!(
+        record.state,
+        WorkflowRunState::Cancelled | WorkflowRunState::Interrupted
+    )
+}
+
+/// A step's label and colour. In a halted run nothing is still running or waiting.
+fn shown_state(state: StepState, halted: bool) -> (&'static str, Tone) {
+    match state {
+        StepState::Running | StepState::Waiting if halted => ("Stopped", Tone::Neutral),
+        _ => (state_label(state), state_tone(state)),
+    }
+}
+
+/// The line entering step `i` (`i == len` is the line into End).
+fn link_into(record: &WorkflowRun, i: usize, tick: u32) -> Link {
+    if record.states.get(i) == Some(&StepState::Running) && !halted(record) {
+        Link::Flowing(tick)
+    } else if i > 0 && record.states[i - 1] == StepState::Done {
+        Link::Done
+    } else {
+        Link::Idle
+    }
+}
+
+/// Three dashes between two nodes; on a flowing link one bright dash moves downwards.
+fn connector<'a>(link: Link) -> Element<'a, Message> {
+    let mut dashes = column![].spacing(3).align_x(iced::Center);
+    for dash in 0..3u32 {
+        dashes = dashes.push(container(widget::Space::new()).width(2).height(5).style(
+            move |t: &Theme| {
+                let k = tokens(t);
+                let color = match link {
+                    Link::Idle => k.border,
+                    Link::Done => t.palette().success,
+                    Link::Flowing(tick) if tick % 3 == dash => k.accent,
+                    Link::Flowing(_) => k.accent.scale_alpha(0.3),
+                };
+                container::Style {
+                    background: Some(color.into()),
+                    border: iced::border::rounded(1),
+                    ..Default::default()
+                }
+            },
+        ));
+    }
+    container(dashes).center_x(Fill).padding([3, 0]).into()
+}
+
+/// The tinted square that carries a step's kind.
+fn kind_tile<'a>(kind: StepKind) -> Element<'a, Message> {
+    container(text(kind_icon(kind)).size(14))
+        .center_x(32)
+        .center_y(32)
+        .style(|t: &Theme| {
+            let k = tokens(t);
+            container::Style {
+                background: Some(k.active.into()),
+                text_color: Some(k.muted),
+                border: iced::border::rounded(9),
+                ..Default::default()
+            }
+        })
         .into()
+}
+
+/// "2 agents · 1 confirm", or during a run how far it got.
+fn summary(steps: &[Step], states: Option<&[StepState]>) -> String {
+    if let Some(states) = states {
+        let done = states.iter().filter(|s| **s == StepState::Done).count();
+        return format!("{done} of {} steps done", steps.len());
+    }
+    StepKind::ALL
+        .iter()
+        .filter_map(|&kind| {
+            let n = steps.iter().filter(|s| s.kind == kind).count();
+            let plural = if n == 1 { "" } else { "s" };
+            (n > 0).then(|| format!("{n} {}{plural}", kind.label().to_lowercase()))
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn pill<'a>(label: &'a str) -> Element<'a, Message> {
@@ -210,45 +314,82 @@ impl Wise {
         } else {
             top = top.push(text(&flow.name).size(16).font(BOLD));
         }
-        let mut chain = column![pill("Start")].spacing(2);
+        top = top.push(
+            text(summary(&flow.steps, states.map(Vec::as_slice)))
+                .size(11)
+                .style(muted_text),
+        );
+        let link = |i| {
+            wf.run
+                .as_ref()
+                .map_or(Link::Idle, |r| link_into(&r.record, i, self.ticks))
+        };
+        let mut chain = column![pill("Start")];
         for (i, step) in flow.steps.iter().enumerate() {
             let state = states.map(|s| s[i]);
-            let mut line = row![
-                text(kind_icon(step.kind)).size(16),
+            let model = match step.kind {
+                StepKind::Agent if !step.model.is_empty() => format!(" · {}", step.model),
+                _ => String::new(),
+            };
+            let mut eyebrow = row![
+                text(format!("{}{model}", step.kind.label().to_uppercase()))
+                    .size(10)
+                    .style(muted_text)
+                    .width(Fill)
+            ]
+            .spacing(5)
+            .align_y(iced::Center);
+            let mut waiting = false;
+            if let Some(state) = state {
+                let halted = wf.run.as_ref().is_some_and(|r| halted(&r.record));
+                let (label, level) = shown_state(state, halted);
+                waiting = state == StepState::Waiting && !halted;
+                // The dot fades on every other tick while the step is working.
+                let dim = state == StepState::Running && !halted && self.ticks % 2 == 1;
+                let dot = text("●").size(9).style(move |t: &Theme| {
+                    let color = match level {
+                        Tone::Good => t.palette().success,
+                        Tone::Warn => t.palette().warning,
+                        Tone::Bad => t.palette().danger,
+                        Tone::Active => tokens(t).accent,
+                        Tone::Neutral => tokens(t).muted,
+                    };
+                    text::Style {
+                        color: Some(color.scale_alpha(if dim { 0.35 } else { 1.0 })),
+                    }
+                });
+                let mut name = tone(label.into(), level).size(11);
+                if matches!(level, Tone::Neutral) {
+                    name = name.style(muted_text);
+                }
+                eyebrow = eyebrow.push(dot).push(name);
+            }
+            let line = row![
+                kind_tile(step.kind),
                 column![
+                    eyebrow,
                     text(&step.name).size(14).font(BOLD),
-                    text(subtitle(step)).size(12).style(muted_text)
+                    text(subtitle(step))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .style(muted_text)
                 ]
-                .spacing(2)
+                .spacing(3)
                 .width(Fill),
             ]
-            .spacing(10)
+            .spacing(12)
             .align_y(iced::Center);
-            if let Some(state) = state {
-                // A step that was mid-flight when the run was stopped is not still running.
-                let stopped = state == StepState::Running
-                    && wf.run.as_ref().is_some_and(|r| {
-                        matches!(
-                            r.record.state,
-                            WorkflowRunState::Cancelled | WorkflowRunState::Interrupted
-                        )
-                    });
-                let (label, level) = if stopped {
-                    ("Stopped", Tone::Neutral)
-                } else {
-                    (state_label(state), state_tone(state))
-                };
-                line = line.push(tone(label.into(), level).size(12));
-            }
-            chain = chain.push(connector()).push(
+            chain = chain.push(connector(link(i))).push(
                 button(line)
                     .on_press(m(Msg::ShowStep(i)))
                     .width(Fill)
                     .padding([10, 12])
-                    .style(node_style(current == Some(i))),
+                    .style(step_style(current == Some(i), waiting)),
             );
         }
-        chain = chain.push(connector()).push(pill("End"));
+        chain = chain
+            .push(connector(link(flow.steps.len())))
+            .push(pill("End"));
         let mut body = column![
             top,
             scrollable(container(chain).padding(iced::Padding {
@@ -679,7 +820,9 @@ impl Wise {
         let Some(run) = self.wf.run.as_ref() else {
             return column![].into();
         };
-        pills(&run.record, run.record.current, |i| m(Msg::ShowStep(i)))
+        pills(&run.record, run.record.current, self.ticks, |i| {
+            m(Msg::ShowStep(i))
+        })
     }
 
     /// A past run: its steps (any can be opened) and what the chosen one left behind.
@@ -748,7 +891,7 @@ impl Wise {
         };
         column![
             top,
-            pills(&h.record, h.shown, |i| m(Msg::HistoryStep(i))),
+            pills(&h.record, h.shown, 0, |i| m(Msg::HistoryStep(i))),
             container(
                 column![
                     container(text(title).size(14).font(BOLD)).padding([8, 12]),
@@ -926,8 +1069,8 @@ fn subtitle(step: &Step) -> String {
         StepKind::Tool => step.command.as_str(),
     };
     let first = text.lines().next().unwrap_or("").trim();
-    let mut shown: String = first.chars().take(28).collect();
-    if first.chars().count() > 28 {
+    let mut shown: String = first.chars().take(34).collect();
+    if first.chars().count() > 34 {
         shown.push('…');
     }
     if shown.is_empty() {
@@ -954,41 +1097,43 @@ fn small<'a>(label: &'a str, msg: Msg) -> Element<'a, Message> {
         .into()
 }
 
-/// Longest step name shown under a stepper circle before it is cut with an ellipsis.
-const STEP_NAME_MAX: usize = 14;
+/// Past this many steps a cell is too narrow for a name, so one caption names the picked step.
+const NAMED_CELLS: usize = 8;
 
 /// A stepper for `record`: numbered circles joined by lines, each step named underneath.
-/// The cells share the width equally, so nothing scrolls or hides; `on` says what pressing one does.
+/// The cells share the width equally, so nothing scrolls; `on` says what pressing one does.
 fn pills(
     record: &WorkflowRun,
     selected: usize,
+    tick: u32,
     on: impl Fn(usize) -> Message,
 ) -> Element<'_, Message> {
-    let stopped = matches!(
-        record.state,
-        WorkflowRunState::Cancelled | WorkflowRunState::Interrupted
-    );
+    let stopped = halted(record);
     let count = record.workflow.steps.len();
     let mut cells = row![].align_y(iced::alignment::Vertical::Top);
     for (i, step) in record.workflow.steps.iter().enumerate() {
         let state = record.states[i];
         let reached = state == StepState::Done;
+        let pulse = state == StepState::Running && !stopped && tick % 2 == 1;
         let picked = selected == i;
-        // A line is lit once the step it leaves is done.
-        let line = |lit: bool, shown: bool| {
+        // A line is lit once the step it leaves is done, and pulses into the running step.
+        let line = |into: usize, shown: bool| {
+            let link = link_into(record, into, tick);
             container(widget::Space::new())
                 .width(Fill)
                 .height(2)
-                .style(move |t: &Theme| container::Style {
-                    background: shown.then(|| {
-                        if lit {
-                            t.palette().text
-                        } else {
-                            tokens(t).border
-                        }
-                        .into()
-                    }),
-                    ..Default::default()
+                .style(move |t: &Theme| {
+                    let k = tokens(t);
+                    let color = match link {
+                        Link::Idle => k.border,
+                        Link::Done => t.palette().success,
+                        Link::Flowing(tick) if tick % 2 == 0 => k.accent,
+                        Link::Flowing(_) => k.accent.scale_alpha(0.3),
+                    };
+                    container::Style {
+                        background: shown.then(|| color.into()),
+                        ..Default::default()
+                    }
                 })
         };
         let circle = container(
@@ -1005,9 +1150,12 @@ fn pills(
             let p = t.palette();
             let k = tokens(t);
             let (fill, ink, ring) = match state {
-                StepState::Done => (p.text, k.canvas, p.text),
-                StepState::Running if !stopped => (p.warning, k.canvas, p.warning),
-                StepState::Waiting => (k.hover, p.text, k.accent),
+                StepState::Done => (p.success, k.canvas, p.success),
+                StepState::Running if !stopped => {
+                    let fill = p.warning.scale_alpha(if pulse { 0.7 } else { 1.0 });
+                    (fill, k.canvas, p.warning)
+                }
+                StepState::Waiting if !stopped => (k.hover, p.text, k.accent),
                 StepState::Failed => (p.danger, iced::Color::WHITE, p.danger),
                 _ => (k.active, k.muted, k.active),
             };
@@ -1022,15 +1170,10 @@ fn pills(
                 ..Default::default()
             }
         });
-        // The cell clips, so cut long names at a word-ish length and say so.
-        let shown: String = if step.name.chars().count() > STEP_NAME_MAX {
-            step.name.chars().take(STEP_NAME_MAX - 1).collect::<String>() + "…"
-        } else {
-            step.name.clone()
-        };
-        let name = text(shown)
+        let name = text(&step.name)
             .size(11)
-            .wrapping(text::Wrapping::None)
+            .center()
+            .wrapping(text::Wrapping::WordOrGlyph)
             .style(move |t: &Theme| text::Style {
                 color: Some(if picked || reached {
                     t.palette().text
@@ -1038,13 +1181,14 @@ fn pills(
                     tokens(t).muted
                 }),
             });
-        let cell = column![
-            row![line(reached_before(record, i), i > 0), circle, line(reached, i + 1 < count)]
-                .align_y(iced::Center),
-            container(name).clip(true).center_x(Fill).padding([0, 4]),
+        let mut cell = column![
+            row![line(i, i > 0), circle, line(i + 1, i + 1 < count)].align_y(iced::Center)
         ]
         .spacing(6)
         .width(Fill);
+        if count <= NAMED_CELLS {
+            cell = cell.push(container(name).center_x(Fill).padding([0, 4]));
+        }
         cells = cells.push(
             button(cell)
                 .on_press(on(i))
@@ -1053,10 +1197,43 @@ fn pills(
                 .style(ghost),
         );
     }
-    cells.into()
+    let picked = record.workflow.steps.get(selected);
+    match picked.filter(|_| count > NAMED_CELLS) {
+        Some(step) => column![
+            cells,
+            container(text(format!("Step {} of {count} · {}", selected + 1, step.name)).size(12))
+                .center_x(Fill),
+        ]
+        .spacing(2)
+        .into(),
+        None => cells.into(),
+    }
 }
 
-/// Whether the step before `i` is done (the line entering step `i` is lit).
-fn reached_before(record: &WorkflowRun, i: usize) -> bool {
-    i > 0 && record.states[i - 1] == StepState::Done
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wise_domain::Workflow;
+
+    #[test]
+    fn links_follow_the_run_and_a_halted_run_never_flows() {
+        let flow = Workflow::engineering();
+        let mut states = vec![StepState::Pending; flow.steps.len()];
+        states[0] = StepState::Done;
+        states[1] = StepState::Running;
+        assert!(summary(&flow.steps, Some(&states)).starts_with("1 of "));
+        let mut record: WorkflowRun = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::nil(), "workflow": flow, "project_id": uuid::Uuid::nil(),
+            "task": "", "dir": "", "worktree": "", "branch": "", "state": "Running",
+            "current": 1, "states": states, "started_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        assert_eq!(link_into(&record, 0, 4), Link::Idle);
+        assert_eq!(link_into(&record, 1, 4), Link::Flowing(4));
+        assert_eq!(link_into(&record, 2, 4), Link::Idle);
+        record.state = WorkflowRunState::Cancelled;
+        assert_eq!(link_into(&record, 1, 4), Link::Done);
+        assert_eq!(shown_state(StepState::Waiting, true).0, "Stopped");
+        assert_eq!(shown_state(StepState::Waiting, false).0, "Waiting");
+    }
 }

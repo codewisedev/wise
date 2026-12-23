@@ -122,6 +122,46 @@ pub fn parse(output: &str) -> Review {
     review
 }
 
+/// The same output for a person to read; `None` when it is not a CodeRabbit review.
+pub fn readable(output: &str) -> Option<String> {
+    let review = parse(output);
+    if !review.complete && review.error.is_none() && review.findings.is_empty() {
+        return None;
+    }
+    let mut parts = vec![match (&review.error, review.findings.len()) {
+        (Some(error), _) => format!("Review failed: {error}"),
+        (None, 0) => "Review completed: no comments.".to_owned(),
+        (None, 1) => "Review completed: 1 comment.".to_owned(),
+        (None, n) => format!("Review completed: {n} comments."),
+    }];
+    for event in output
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+    {
+        let files: Vec<&str> = event["reviewedFiles"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if !files.is_empty() {
+            parts.push(format!("Reviewed files: {}", files.join(", ")));
+        }
+        // Progress notes worth reading, such as a missing Git remote.
+        if event["type"] == "status" && !text(&event, "message").is_empty() {
+            parts.push(format!("Note: {}", text(&event, "message")));
+        }
+    }
+    parts.extend(review.findings.iter().map(|f| {
+        format!(
+            "[{}] {}\n{}\n{}",
+            f.severity.label(),
+            f.place(),
+            f.title,
+            f.comment
+        )
+    }));
+    Some(parts.join("\n\n"))
+}
+
 /// What the next agent is told to fix: the chosen findings, one section each. Nothing chosen
 /// gives an instruction to change nothing, so a run is never blocked by an empty selection.
 pub fn selection_text(chosen: &[&Finding]) -> String {
@@ -153,6 +193,17 @@ mod tests {
     use super::*;
 
     const STREAM: &str = "{\"type\":\"review_context\",\"workingDirectory\":\"/w\"}\n{\"type\":\"heartbeat\"}\nnot json at all\n{\"type\":\"finding\",\"severity\":\"minor\",\"fileName\":\"b.rs\",\"title\":\"Rename\",\"comment\":\"Use a better name.\",\"startLine\":3,\"endLine\":3}\n{\"type\":\"finding\",\"severity\":\"critical\",\"fileName\":\"a.rs\",\"codegenInstructions\":\"Check for None.\",\"startLine\":10,\"endLine\":12}\n{\"type\":\"status\",\"phase\":\"x\"}\n{\"type\":\"complete\",\"reused\":false}\n{\"type\":\"finding\"";
+
+    #[test]
+    fn a_review_reads_as_text_and_other_output_is_left_alone() {
+        let out = r#"{"type":"status","message":"No Git remote."}
+{"type":"complete","reviewedFiles":["hello.py"]}"#;
+        assert_eq!(
+            readable(out).unwrap(),
+            "Review completed: no comments.\n\nNote: No Git remote.\n\nReviewed files: hello.py"
+        );
+        assert_eq!(readable("graph updated\n"), None);
+    }
 
     #[test]
     fn findings_come_most_severe_first_and_noise_is_skipped() {

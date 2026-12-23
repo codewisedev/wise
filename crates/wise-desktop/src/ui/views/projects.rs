@@ -4,21 +4,32 @@ use crate::*;
 use iced::widget::{column, row};
 
 impl Wise {
-    /// The body of the New project modal.
+    /// The body of the New project and Edit project modal.
     pub(crate) fn project_modal_body(&self) -> Element<'_, Message> {
+        let editing = self.editing_project.is_some();
         column![
-            text("New project").size(22),
+            text(if editing {
+                "Edit project"
+            } else {
+                "New project"
+            })
+            .size(22),
             self.field("Title, e.g. Marketing", &self.form.name, "name"),
-            swatches(&self.form.color, Message::NewColor),
+            // An existing project's colour is picked on its own page.
+            (!editing).then(|| swatches(&self.form.color, Message::NewColor)),
             text_editor(&self.form.body)
                 .placeholder("Description: what is this project about?")
                 .on_action(Message::Body)
                 .height(110)
                 .style(editor_style),
-            button("Create project")
-                .on_press(Message::CreateProject)
-                .padding([8, 16])
-                .style(primary)
+            button(if editing {
+                "Save changes"
+            } else {
+                "Create project"
+            })
+            .on_press(Message::CreateProject)
+            .padding([8, 16])
+            .style(primary)
         ]
         .spacing(12)
         .into()
@@ -88,7 +99,11 @@ impl Wise {
                     column![
                         row![
                             text("●").color(self.project_color(project.id)),
-                            text(&project.name).size(20)
+                            text(&project.name).size(20).width(Fill),
+                            button(text("Edit").size(13))
+                                .on_press(Message::EditProject(project.id))
+                                .padding([6, 14])
+                                .style(secondary),
                         ]
                         .spacing(8)
                         .align_y(iced::Center),

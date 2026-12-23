@@ -58,6 +58,11 @@ pub(crate) fn shift_month(first: chrono::NaiveDate, delta: i32) -> chrono::Naive
 pub(crate) fn end_of_day(day: chrono::NaiveDate) -> DateTime<Utc> {
     day.and_hms_opt(23, 59, 59).unwrap_or_default().and_utc()
 }
+/// Unfinished and past its due day. A due day is stored as its last second in UTC, so its UTC
+/// date is the day that was picked.
+pub(crate) fn overdue(issue: &Issue, today: chrono::NaiveDate) -> bool {
+    issue.status != Status::Done && issue.due_at.is_some_and(|d| d.date_naive() < today)
+}
 /// Whether a folder belongs to a Git checkout (a plain file-system check, cheap enough for a view).
 pub(crate) fn git_folder(location: &str) -> bool {
     wise_runtime::git::toplevel(std::path::Path::new(location)).is_some()
@@ -92,6 +97,51 @@ pub(crate) fn hex_color(hex: &str) -> Color {
         .map_or(Color::from_rgb8(0x8e, 0x99, 0xa8), |rgb| {
             Color::from_rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
         })
+}
+
+/// An agent's round picture: its character, or else its initials.
+pub(crate) fn face<'a>(
+    name: &str,
+    avatar: &wise_domain::Avatar,
+    size: f32,
+) -> Element<'a, Message> {
+    if !avatar.character.is_empty() {
+        return iced::widget::image(crate::avatar::handle(&avatar.character, &avatar.color))
+            .width(size)
+            .height(size)
+            .into();
+    }
+    let initials: String = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter_map(|word| word.chars().next())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect();
+    // The chosen colour, or else one that follows the name.
+    let color = if avatar.color.is_empty() {
+        label_color(name)
+    } else {
+        hex_color(&avatar.color)
+    };
+    container(
+        text(initials)
+            .size(size * 0.4)
+            .font(BOLD)
+            .color(Color::WHITE),
+    )
+    .center(size)
+    .style(move |_: &Theme| container::Style {
+        background: Some(color.into()),
+        border: iced::border::rounded(size / 2.0),
+        ..Default::default()
+    })
+    .into()
+}
+
+/// A colour picked from the palette, the same every time for the same name.
+pub(crate) fn label_color(label: &str) -> Color {
+    let sum: usize = label.bytes().map(usize::from).sum();
+    hex_color(PROJECT_COLORS[sum % PROJECT_COLORS.len()])
 }
 
 /// A row of color squares; the one matching `current` gets a ring.
@@ -226,33 +276,6 @@ pub(crate) fn action_button<'a>(
         .on_press_maybe(message)
         .style(primary)
         .into()
-}
-
-/// Icon over label; a nonzero `badge` shows an unread count next to the icon.
-pub(crate) fn nav_style(theme: &Theme, active: bool, danger: bool, t: f32) -> button::Style {
-    let wash = if danger {
-        tokens(theme).danger_wash
-    } else {
-        tokens(theme).hover
-    };
-    let background = if active {
-        tokens(theme).active
-    } else {
-        Color { a: t, ..wash }
-    };
-    button::Style {
-        background: Some(background.into()),
-        text_color: if danger {
-            theme.palette().danger
-        } else {
-            theme.palette().text
-        },
-        border: iced::Border {
-            radius: RADIUS.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    }
 }
 
 /// A row of tab buttons over a hairline.
@@ -680,11 +703,7 @@ pub(crate) fn horizontal_rule<'a>(height: impl Into<iced::Pixels>) -> iced::widg
     iced::widget::rule::horizontal(height).style(hairline)
 }
 
-pub(crate) fn vertical_rule<'a>(width: impl Into<iced::Pixels>) -> iced::widget::Rule<'a> {
-    iced::widget::rule::vertical(width).style(hairline)
-}
-
-/// Lucide (ISC, see assets/fonts/LICENSE-lucide.txt): one icon font for the whole sidebar.
+/// Lucide (ISC, see assets/fonts/LICENSE-lucide.txt): one icon font for the dock and lists.
 pub(crate) const ICON_FONT: iced::Font = iced::Font::with_name("lucide");
 pub(crate) mod icon {
     pub const HOME: char = '\u{e0f5}';
@@ -700,12 +719,14 @@ pub(crate) mod icon {
     pub const SCHEDULES: char = '\u{e087}';
     pub const WORKFLOWS: char = '\u{e425}';
     pub const SYNC: char = '\u{e145}';
+    pub const CHECK_ALL: char = '\u{e38e}';
+    pub const CALENDAR: char = '\u{e063}';
+    pub const EYE: char = '\u{e0ba}';
+    pub const DOCUMENT: char = '\u{e0cc}';
     pub const SETTINGS: char = '\u{e154}';
     pub const QUIT: char = '\u{e140}';
-    pub const CHEVRON_RIGHT: char = '\u{e06f}';
-    pub const CHEVRON_DOWN: char = '\u{e06d}';
 }
-/// One icon glyph at the sidebar size, in the muted colour.
+/// One icon glyph at list size, in the muted colour.
 pub(crate) fn icon_text<'a>(glyph: char) -> iced::widget::Text<'a> {
     text(glyph.to_string())
         .font(ICON_FONT)

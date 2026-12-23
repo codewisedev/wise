@@ -4,9 +4,6 @@ use crate::ui::theme::{RADIUS_LG, tokens};
 use crate::*;
 use iced::widget::{column, row};
 
-/// shortcut: only this many issues are listed to pick from; narrow the project filter for more.
-const PICKABLE: usize = 50;
-
 /// The unit of an "Every N …" repeat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum IntervalUnit {
@@ -116,53 +113,6 @@ impl Wise {
         .into()
     }
 
-    /// The issues to schedule, one selectable row each.
-    fn schedule_issue_list(&self) -> Element<'_, Message> {
-        let needle = self.form.schedule_search.to_lowercase();
-        let matching: Vec<&Issue> = self
-            .snapshot
-            .issues
-            .iter()
-            .filter(|i| {
-                self.in_scope(i)
-                    && format!("{} {} {}", i.number, i.title, i.labels.join(" "))
-                        .to_lowercase()
-                        .contains(&needle)
-            })
-            .collect();
-        let mut list = column![].spacing(6);
-        if matching.is_empty() {
-            list = list.push(text("No issue matches.").size(13).style(muted_text));
-        }
-        for issue in matching.into_iter().take(PICKABLE) {
-            let picked = Some(issue.id) == self.issue;
-            list = list.push(
-                button(
-                    row![
-                        text(format!("WISE-{}", issue.number))
-                            .size(12)
-                            .font(iced::Font::MONOSPACE)
-                            .style(muted_text),
-                        text(&issue.title).size(13).width(Fill),
-                        text(if picked { "Selected" } else { "" }).size(12).style(muted_text),
-                    ]
-                    .spacing(10)
-                    .align_y(iced::Center),
-                )
-                .on_press(Message::SelectIssue(issue.id))
-                .width(Fill)
-                .padding([7, 10])
-                .style(row_card_style(picked)),
-            );
-        }
-        container(scrollable(list.padding(iced::Padding {
-            right: 14.0,
-            ..Default::default()
-        })))
-        .max_height(220)
-        .into()
-    }
-
     /// "Repeat": quick choices, then a custom "Every N unit", like a calendar's repeat menu.
     fn repeat_picker(&self) -> Element<'_, Message> {
         let minutes: Option<u32> = self.form.interval.parse().ok().filter(|m| *m > 0);
@@ -217,7 +167,11 @@ impl Wise {
             cards = cards.push(self.schedule_card(schedule));
         }
         if self.snapshot.schedules.is_empty() {
-            cards = cards.push(text("No schedules yet. Add one below.").size(13).style(muted_text));
+            cards = cards.push(
+                text("No schedules yet. Add one below.")
+                    .size(13)
+                    .style(muted_text),
+            );
         }
         content = content.push(container(cards).padding(iced::Padding {
             top: 12.0,
@@ -227,28 +181,38 @@ impl Wise {
             .agents()
             .into_iter()
             .find(|a| Some(a.id) == self.assigned_agent);
-        let mut form = column![
-            text("1. Choose its agent and how often").size(13).font(BOLD),
+        let project = self
+            .projects()
+            .into_iter()
+            .find(|p| Some(p.id) == self.project);
+        let form = column![
+            text("1. Write the task").size(13).font(BOLD),
+            pick_list(self.projects(), project, Message::IssueProject)
+                .placeholder("Project")
+                .padding([8, 14])
+                .style(picker_style)
+                .menu_style(picker_menu),
+            self.field("Task title", &self.form.schedule_title, "schedule_title"),
+            text_editor(&self.form.schedule_body)
+                .placeholder("What should the agent do each time?")
+                .on_action(Message::ScheduleBody)
+                .height(110)
+                .style(editor_style),
+            text("2. Choose its agent and how often")
+                .size(13)
+                .font(BOLD),
             pick_list(self.agents(), agent, Message::AgentChoice)
                 .placeholder("Agent")
                 .padding([8, 14])
                 .style(picker_style)
                 .menu_style(picker_menu),
             self.repeat_picker(),
-            text("2. Pick an issue").size(13).font(BOLD),
-            self.field("Search issues", &self.form.schedule_search, "schedule_search"),
-            self.schedule_issue_list(),
-        ]
-        .spacing(10);
-        if let Some(issue) = self.current_issue() {
-            form = form.push(self.place_picker(issue.project_id));
-        }
-        form = form.push(
             button("Create schedule")
                 .on_press(Message::Schedule)
                 .padding([8, 16])
                 .style(primary),
-        );
+        ]
+        .spacing(10);
         content = content.push(group("New schedule", form.into()));
         scrollable(content.spacing(14).padding(iced::Padding {
             right: 16.0,

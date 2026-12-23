@@ -483,7 +483,13 @@ impl Wise {
                     let file = picked
                         .filter(|(f, _)| f.status != wise_domain::diff::FileStatus::Deleted)
                         .map(|(_, (_, abs))| abs.clone());
-                    if let Err(error) = open_in_editor(&folder, file.as_deref()) {
+                    let opened = match index {
+                        Some(_) => {
+                            open_in_editor(&folder, file.as_deref(), self.prefs.path("code"))
+                        }
+                        None => open_folder(&folder),
+                    };
+                    if let Err(error) = opened {
                         self.wf.error = error;
                     }
                     return Task::none();
@@ -506,7 +512,11 @@ impl Wise {
                 let file = picked
                     .filter(|(f, _)| f.status != wise_domain::diff::FileStatus::Deleted)
                     .map(|(_, (_, abs))| abs.clone());
-                if let Err(error) = open_in_editor(&folder, file.as_deref()) {
+                let opened = match index {
+                    Some(_) => open_in_editor(&folder, file.as_deref(), self.prefs.path("code")),
+                    None => open_folder(&folder),
+                };
+                if let Err(error) = opened {
                     self.wf.error = error;
                 }
                 Task::none()
@@ -885,7 +895,7 @@ impl Wise {
         // A task names its own folders; a run with no task works where the project defaults to.
         let (resource_id, extra_ids) = match &issue {
             Some(issue) => self.issue_places(issue),
-            None => (self.place_for(project.id), vec![]),
+            None => (self.default_place(project.id), vec![]),
         };
         let project_id = project.id;
         let main_title = project
@@ -969,7 +979,9 @@ impl Wise {
             self.wf.brief_files.push((file.path.clone(), to));
         }
         if !self.wf.brief_files.is_empty() {
-            record.task.push_str("\n\nFiles attached to this task (read-only copies):\n");
+            record
+                .task
+                .push_str("\n\nFiles attached to this task (read-only copies):\n");
             for (_, to) in &self.wf.brief_files {
                 record.task.push_str(&format!("- {}\n", to.display()));
             }
@@ -1036,10 +1048,10 @@ impl Wise {
                 ));
             };
             step = launcher::with_agent(&step, agent);
-            match (agent.provider, agent.executable.trim()) {
-                (wise_domain::Provider::Codex, "") => codex = Some("codex".into()),
+            match (agent.provider, agent.program()) {
                 (wise_domain::Provider::Codex, exe) => codex = Some(exe.to_owned()),
-                (_, "") => {}
+                // The bare name keeps the program already chosen above.
+                (_, "" | "claude") => {}
                 (_, exe) => claude = exe.to_owned(),
             }
         }
@@ -1591,13 +1603,22 @@ fn history_body(record: &WorkflowRun, step: usize) -> (HistoryBody, Option<DiffR
     };
     match steps[step].kind {
         StepKind::Agent => (note(step), None),
-        StepKind::Tool => (
-            saved(
-                launcher::output_file(&record.dir, step),
-                "This step saved no output. The terminal's text is not kept after the step ends.",
-            ),
-            None,
-        ),
+        StepKind::Tool => {
+            // What the command saved itself, or else the copy of its terminal output.
+            let own = launcher::output_file(&record.dir, step);
+            let path = if own.exists() {
+                own
+            } else {
+                own.with_extension("log")
+            };
+            let body = match saved(path, "This step saved no output.") {
+                HistoryBody::Output(text) => {
+                    HistoryBody::Output(wise_domain::review::readable(&text).unwrap_or(text))
+                }
+                other => other,
+            };
+            (body, None)
+        }
         StepKind::Confirm => match steps[step].confirm {
             ConfirmView::Summary => {
                 let agent = (0..step).rev().find(|&i| steps[i].kind == StepKind::Agent);
@@ -1770,10 +1791,38 @@ fn save_edits(run: &ActiveRun) -> Result<(), String> {
     }
 }
 
+/// Shows `folder` in the desktop's file manager.
+fn open_folder(folder: &Path) -> Result<(), String> {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let mut child = std::process::Command::new(program)
+        .arg(folder)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Could not open the folder with {program}: {e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 /// Opens `file` (inside `folder`) in VS Code, or just the folder. `WISE_EDITOR` names another
 /// program, which tests use.
-pub(crate) fn open_in_editor(folder: &Path, file: Option<&Path>) -> Result<(), String> {
-    let program = std::env::var_os("WISE_EDITOR").unwrap_or_else(|| "code".into());
+pub(crate) fn open_in_editor(
+    folder: &Path,
+    file: Option<&Path>,
+    custom: Option<&str>,
+) -> Result<(), String> {
+    // The path saved in Settings → Services, when there is one.
+    let program = std::env::var_os("WISE_EDITOR")
+        .unwrap_or_else(|| wise_runtime::connect::executable_for("code", custom).into());
     open_with(&program, folder, file)
 }
 
@@ -2416,7 +2465,6 @@ mod tests {
             kind: ResourceKind::Folder,
             location: plain.display().to_string(),
         });
-        app.run_place = Some(Some(id));
         let (record, place) = app.begin_run().expect("a plain folder works");
         assert_eq!(place, place::Place::InPlace(plain.clone()));
         assert!(record.in_place && record.branch.is_empty());
@@ -2442,6 +2490,7 @@ mod tests {
                 title: "Write the launch brief".into(),
                 description: "Two paragraphs".into(),
                 due_at: None,
+                remind_at: None,
                 labels: vec![],
             })
             .await
@@ -2522,13 +2571,14 @@ mod tests {
         let plain = tmp.path().join("media");
         std::fs::create_dir(&plain).unwrap();
         let id = Uuid::new_v4();
+        // The only folder, so the workflow works in it.
+        app.snapshot.projects[0].resources.clear();
         app.snapshot.projects[0].resources.push(Resource {
             id,
             title: "Media".into(),
             kind: ResourceKind::Folder,
             location: plain.display().to_string(),
         });
-        app.run_place = Some(Some(id));
         app.wf.draft = Some(flow(vec![Step::agent("A", "p", "")]));
         app.wf.task = "x".into();
         app.wf.dirty = false;

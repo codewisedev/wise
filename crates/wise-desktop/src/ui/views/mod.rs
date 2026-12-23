@@ -1,14 +1,16 @@
 mod agents;
 mod board;
 mod diff;
+mod dock;
 mod inbox;
-mod issues;
+mod issue_list;
+pub(crate) mod issues;
 mod mcp;
 mod overview;
+mod overview_stats;
 mod projects;
 mod runs;
 pub(crate) mod schedules;
 mod settings;
 mod shell;
 mod skills;
-mod timeline;

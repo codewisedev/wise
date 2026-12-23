@@ -111,6 +111,11 @@ fn front_matter(text: &str) -> Option<(String, String)> {
     Some((name, field("description").unwrap_or_default()))
 }
 
+/// Name and description of the skill in `dir`, if it is one.
+fn skill_at(dir: &Path) -> Option<(String, String)> {
+    front_matter(&std::fs::read_to_string(dir.join("SKILL.md")).ok()?)
+}
+
 /// Adds `prefix` + name for every `<dir>/*/SKILL.md`; returns how many it found.
 fn skills_in_dir(dir: &Path, prefix: &str, found: &mut BTreeMap<String, String>) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -118,10 +123,7 @@ fn skills_in_dir(dir: &Path, prefix: &str, found: &mut BTreeMap<String, String>)
     };
     let mut count = 0;
     for entry in entries.flatten() {
-        let Ok(text) = std::fs::read_to_string(entry.path().join("SKILL.md")) else {
-            continue;
-        };
-        if let Some((name, description)) = front_matter(&text) {
+        if let Some((name, description)) = skill_at(&entry.path()) {
             found
                 .entry(format!("{prefix}{name}"))
                 .or_insert(description);
@@ -129,6 +131,67 @@ fn skills_in_dir(dir: &Path, prefix: &str, found: &mut BTreeMap<String, String>)
         }
     }
     count
+}
+
+/// Skills of the plugins Claude Code would load: installed or synced, and not switched off.
+fn claude_plugin_skills(home: &Path, found: &mut BTreeMap<String, String>) {
+    let enabled = read_json(&home.join(".claude/settings.json"))
+        .map(|v| v["enabledPlugins"].clone())
+        .unwrap_or_default();
+    let installed = read_json(&home.join(".claude/plugins/installed_plugins.json"))
+        .and_then(|v| v["plugins"].as_object().cloned())
+        .unwrap_or_default();
+    let mut roots = vec![];
+    for (key, installs) in &installed {
+        if enabled[key.as_str()] == false {
+            continue;
+        }
+        let name = key.split('@').next().unwrap_or(key).to_owned();
+        for install in installs.as_array().into_iter().flatten() {
+            if let Some(path) = install["installPath"].as_str() {
+                roots.push((name.clone(), PathBuf::from(path)));
+            }
+        }
+    }
+    // Plugins synced from claude.ai: `synced/<account>/<plugin>`.
+    let synced = std::fs::read_dir(home.join(".claude/plugins/synced"));
+    for account in synced.into_iter().flatten().flatten() {
+        for plugin in std::fs::read_dir(account.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = plugin.file_name().to_string_lossy().into_owned();
+            if enabled[format!("{name}@synced").as_str()] != false {
+                roots.push((name, plugin.path()));
+            }
+        }
+    }
+    // Claude names a plugin's skill `plugin:skill`.
+    for (name, root) in roots {
+        let prefix = format!("{name}:");
+        let manifest = read_json(&root.join(".claude-plugin/plugin.json"))
+            .map(|v| v["skills"].clone())
+            .unwrap_or_default();
+        // The manifest may name one path or several, each a skill or a folder of skills.
+        let listed = manifest.as_array().cloned().unwrap_or(vec![manifest]);
+        let mut count = skills_in_dir(&root.join("skills"), &prefix, found);
+        for path in listed.iter().filter_map(|p| p.as_str()) {
+            let dir = root.join(path);
+            if let Some((skill, description)) = skill_at(&dir) {
+                found
+                    .entry(format!("{prefix}{skill}"))
+                    .or_insert(description);
+                count += 1;
+            } else {
+                count += skills_in_dir(&dir, &prefix, found);
+            }
+        }
+        // Some plugins ship their skills under `.claude/skills` instead.
+        if count == 0 {
+            skills_in_dir(&root.join(".claude/skills"), &prefix, found);
+        }
+    }
 }
 
 pub(crate) fn skills_in(provider: Provider, home: &Path) -> Vec<ServiceSkill> {
@@ -141,25 +204,7 @@ pub(crate) fn skills_in(provider: Provider, home: &Path) -> Vec<ServiceSkill> {
         }
         Provider::Claude => {
             skills_in_dir(&home.join(".claude/skills"), "", &mut found);
-            let plugins = read_json(&home.join(".claude/plugins/installed_plugins.json"))
-                .and_then(|v| v["plugins"].as_object().cloned())
-                .unwrap_or_default();
-            // Claude names a plugin's skill `plugin:skill`, the plugin being the part before `@`.
-            for (key, installs) in &plugins {
-                let prefix = format!("{}:", key.split('@').next().unwrap_or(key));
-                for path in installs
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|i| i["installPath"].as_str())
-                {
-                    let root = Path::new(path);
-                    // Some plugins ship their skills under `.claude/skills` instead.
-                    if skills_in_dir(&root.join("skills"), &prefix, &mut found) == 0 {
-                        skills_in_dir(&root.join(".claude/skills"), &prefix, &mut found);
-                    }
-                }
-            }
+            claude_plugin_skills(home, &mut found);
         }
         _ => {}
     }
@@ -208,6 +253,42 @@ mod tests {
             .collect();
         assert_eq!(ids, ["fable", "opus", "sonnet", "haiku", "claude-x[1m]"]);
         assert!(models_in(Provider::Fixture, tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn plugin_skills_follow_the_manifest_and_skip_switched_off_plugins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let skill = |dir: &str, name: &str| {
+            write(
+                &home.join(dir).join("SKILL.md"),
+                &format!("---\nname: {name}\n---\n"),
+            );
+        };
+        skill("on/skills/deep/nested", "nested");
+        write(
+            &home.join("on/.claude-plugin/plugin.json"),
+            r#"{"skills":["./skills/deep/nested"]}"#,
+        );
+        skill("off/skills/gone", "gone");
+        skill(".claude/plugins/synced/account/data/skills/query", "query");
+        write(
+            &home.join(".claude/plugins/installed_plugins.json"),
+            &serde_json::json!({"plugins": {
+                "on@m": [{"installPath": home.join("on")}],
+                "off@m": [{"installPath": home.join("off")}],
+            }})
+            .to_string(),
+        );
+        write(
+            &home.join(".claude/settings.json"),
+            r#"{"enabledPlugins":{"on@m":true,"off@m":false}}"#,
+        );
+        let names: Vec<_> = skills_in(Provider::Claude, home)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, ["data:query", "on:nested"]);
     }
 
     #[test]

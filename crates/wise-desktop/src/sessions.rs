@@ -209,7 +209,7 @@ impl Wise {
         let project = issue.as_ref().map(|i| i.project_id).unwrap_or_default();
         let resource_id = issue
             .as_ref()
-            .map_or_else(|| self.place_for(project), |i| self.issue_places(i).0);
+            .map_or_else(|| self.default_place(project), |i| self.issue_places(i).0);
         let conflict = match &issue {
             Some(issue) => self.issue_conflict(issue),
             None => self.folder_conflict(project, resource_id),
@@ -280,6 +280,7 @@ mod tests {
                 description: "Short and friendly".into(),
                 labels: vec![],
                 due_at: None,
+                remind_at: None,
             })
             .await
             .unwrap();
@@ -294,6 +295,7 @@ mod tests {
             service_skills: vec![],
             mcp_servers: vec![],
             lean_context: false,
+            avatar: Default::default(),
             skill_ids: vec![],
         };
         let agent_id = agent.id;

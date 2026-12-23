@@ -74,7 +74,7 @@ pub fn launch(
         }
     }
     Ok(Launch {
-        program: agent.executable.clone(),
+        program: agent.program().to_owned(),
         args,
         env: HashMap::new(),
         cwd: cwd.to_owned(),
@@ -124,7 +124,7 @@ pub fn resume(
         }
     }
     Ok(Launch {
-        program: agent.executable.clone(),
+        program: agent.program().to_owned(),
         args,
         env: HashMap::new(),
         cwd: cwd.to_owned(),
@@ -195,7 +195,7 @@ mod tests {
             id: Uuid::new_v4(),
             name: "a".into(),
             provider,
-            executable: "tool".into(),
+            executable: "/opt/tool".into(),
             arguments: vec![],
             model: model.into(),
             prompt: String::new(),
@@ -203,8 +203,22 @@ mod tests {
             service_skills: vec![],
             mcp_servers: vec![],
             lean_context: false,
+            avatar: Default::default(),
         }
     }
+    #[test]
+    fn a_stray_word_in_executable_never_becomes_the_program() {
+        let mut a = agent(Provider::Codex, "");
+        a.executable = "planner".into();
+        assert_eq!(new_chat(&a, "Do it", &[], &[]).unwrap().program, "codex");
+        assert_eq!(
+            resume(&a, Some("id"), Path::new("/w"), &[], &[])
+                .unwrap()
+                .program,
+            "codex"
+        );
+    }
+
     fn new_chat(a: &Agent, prompt: &str, mcp: &[String], dirs: &[PathBuf]) -> Result<Launch> {
         launch(a, prompt, Path::new("/w"), mcp, dirs, None)
     }
@@ -433,6 +447,7 @@ mod tests {
             service_skills: vec![],
             mcp_servers: vec![],
             lean_context: false,
+            avatar: Default::default(),
             skill_ids: vec![],
         };
         let has = |l: &Launch| {

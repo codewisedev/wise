@@ -1,6 +1,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod app_icon;
+mod avatar;
 mod boards;
+mod docs;
 mod gates_view;
 mod sessions;
 mod tray;
@@ -10,7 +12,7 @@ mod workflows_view;
 use chrono::{DateTime, Datelike, Utc};
 use iced::{
     Animation, Color, Element,
-    Length::{Fill, FillPortion},
+    Length::Fill,
     Point, Subscription, Task, Theme,
     animation::Easing,
     keyboard, mouse,
@@ -27,7 +29,7 @@ use uuid::Uuid;
 use wise_domain::*;
 use wise_runtime::{
     Engine, catalog,
-    connect::{self, Connection, ServiceStatus, ToolStatus},
+    connect::{self, Connection, ServiceStatus},
     hosting::{self, Host, HostStatus},
     manage::{self, McpServer, Plugin, PluginAction},
     place,
@@ -161,6 +163,7 @@ enum Page {
     Plugins,
     Workflows,
     BoardSync,
+    Documents,
     Inbox,
     Settings,
 }
@@ -170,6 +173,7 @@ enum ModalKind {
     Issue,
     Mcp,
     Project,
+    Document,
 }
 /// Which skills the Skills page lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +184,7 @@ enum SkillScope {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InboxTab {
+    All,
     Unread,
     Read,
 }
@@ -200,7 +205,12 @@ enum Section {
 impl Page {
     fn section(self) -> Option<Section> {
         match self {
-            Self::Overview | Self::Projects | Self::Board | Self::Issues | Self::Inbox => {
+            Self::Overview
+            | Self::Projects
+            | Self::Board
+            | Self::Issues
+            | Self::Inbox
+            | Self::Documents => {
                 Some(Section::Work)
             }
             Self::Runs => Some(Section::Runs),
@@ -209,7 +219,7 @@ impl Page {
             Self::Settings => None,
         }
     }
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Overview,
         Self::Projects,
         Self::Board,
@@ -223,6 +233,7 @@ impl Page {
         Self::Workflows,
         Self::BoardSync,
         Self::Inbox,
+        Self::Documents,
         Self::Settings,
     ];
     fn name(self) -> &'static str {
@@ -240,6 +251,7 @@ impl Page {
             Self::Workflows => "Workflows",
             Self::BoardSync => "Board sync",
             Self::Inbox => "Inbox",
+            Self::Documents => "Documents",
             Self::Settings => "Settings",
         }
     }
@@ -254,17 +266,6 @@ impl std::fmt::Display for Choice {
         f.write_str(&self.label)
     }
 }
-/// Where a run works: one of the project's folders, or a private scratch folder (`id: None`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PlaceChoice {
-    id: Option<Uuid>,
-    label: String,
-}
-impl std::fmt::Display for PlaceChoice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.label)
-    }
-}
 /// How an issue is run: by one agent, or by a workflow of agents and confirmations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum RunHow {
@@ -274,6 +275,7 @@ enum RunHow {
 }
 #[derive(Default)]
 struct Form {
+    avatar: wise_domain::Avatar,
     name: String,
     color: String,
     title: String,
@@ -284,6 +286,10 @@ struct Form {
     new_label: String,
     /// RFC 3339 end of the chosen due day, or empty for none.
     due: String,
+    /// The reminder picked for a task not created yet.
+    remind: Option<DateTime<Utc>>,
+    /// The reminder date and time picker, while it is open.
+    picker: Option<ui::views::issues::Pick>,
     /// A note typed in the task's activity.
     note: String,
     source: String,
@@ -297,7 +303,8 @@ struct Form {
     skill_filter: String,
     /// Search box on the Skills page (the agent form has its own).
     skills_search: String,
-    schedule_search: String,
+    schedule_title: String,
+    schedule_body: text_editor::Content,
     /// Title typed for a new subtask of the open issue.
     subtask: String,
     skill_ids: Vec<Uuid>,
@@ -311,6 +318,18 @@ struct Form {
     plugin_id: String,
     resource_title: String,
     resource_location: String,
+}
+/// Whether a task matches the search box; `search` is already lower case.
+fn matches_search(issue: &Issue, search: &str) -> bool {
+    format!(
+        "{} {} {} {}",
+        issue.number,
+        issue.title,
+        issue.description,
+        issue.labels.join(" ")
+    )
+    .to_lowercase()
+    .contains(search)
 }
 struct Wise {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -327,8 +346,6 @@ struct Wise {
     agent: Option<Uuid>,
     assigned_agent: Option<Uuid>,
     run_how: RunHow,
-    /// Untouched (`None`) means the project's default folder.
-    run_place: Option<Option<Uuid>>,
     run_workflow: Option<Uuid>,
     skill: Option<Uuid>,
     provider: Provider,
@@ -357,11 +374,11 @@ struct Wise {
     ticks: u32,
     flash_until: u32,
     creating_project: bool,
+    /// The project the modal is changing; `None` while it creates one.
+    editing_project: Option<Uuid>,
     select_newest_project: bool,
     /// Board/Issues/Overview show every project unless a project filter is chosen.
     show_all: bool,
-    /// The Projects entry of the sidebar is expanded to list the projects.
-    projects_open: bool,
     /// Issue being dragged on the board, and the lane the pointer is over.
     drag: Option<Uuid>,
     drop_lane: Option<Status>,
@@ -374,10 +391,6 @@ struct Wise {
     prefs: ServicePrefs,
     /// Path fields in Settings → Services, by service key, until the user saves them.
     path_drafts: HashMap<String, String>,
-    antigravity: Option<ToolStatus>,
-    /// Result of the last version check of Antigravity, once the user ran it.
-    antigravity_test: Option<Connection>,
-    testing_antigravity: bool,
     testing: Option<Provider>,
     hosts: Vec<HostStatus>,
     /// Per provider: the models and skills its own CLI already has.
@@ -410,9 +423,17 @@ struct Wise {
     modal_anim: Animation<bool>,
     inbox_tab: InboxTab,
     settings_tab: SettingsTab,
+    docs: docs::State,
+    editor: Option<connect::ToolStatus>,
     /// One eased 0..1 value per hovered menu item, so hover fades instead of snapping.
     hover: HashMap<String, Animation<bool>>,
     mcp: Vec<McpServer>,
+    /// claude.ai connectors, shown read-only; `None` until the CLI has answered.
+    connectors: Option<Vec<McpServer>>,
+    /// Tokens of terminal and workflow runs, from the CLIs' own logs.
+    usage: std::collections::HashMap<Uuid, (u64, u64)>,
+    /// Finished runs at the last scan; a new one means reading the logs again.
+    usage_scanned: Option<usize>,
     plugins: Vec<Plugin>,
     /// False until the first load finishes, so an empty list is not mistaken for "none".
     manage_loaded: (bool, bool),
@@ -424,6 +445,7 @@ struct Wise {
     confirm: Option<String>,
     now: Instant,
     creating_issue: bool,
+    creating_schedule: bool,
     cal_open: bool,
     /// First day of the month the calendar shows.
     cal_month: chrono::NaiveDate,
@@ -438,7 +460,7 @@ struct Wise {
     drag_moved: bool,
     quitting: bool,
     window: Option<window::Id>,
-    /// Logical window width; the sidebar collapses to icons below `ui::views::shell::COMPACT_BELOW`.
+    /// Logical window width; the dock sizes its buttons from it.
     win_width: f32,
 }
 #[derive(Debug, Clone)]
@@ -454,6 +476,8 @@ enum Message {
     SettingsTab(SettingsTab),
     Hover(String, bool),
     McpLoaded(Vec<McpServer>),
+    ConnectorsLoaded(Vec<McpServer>),
+    UsageLoaded(std::collections::HashMap<Uuid, (u64, u64)>),
     PluginsLoaded(Vec<Plugin>),
     McpProvider(Provider),
     McpFilter(Option<Provider>),
@@ -464,7 +488,7 @@ enum Message {
     SkillImported(Option<std::result::Result<(String, String), String>>),
     OpenMcpModal,
     OpenProjectModal,
-    ToggleProjects,
+    EditProject(Uuid),
     Confirm(String),
     Recheck,
     Boards(boards::Msg),
@@ -477,7 +501,6 @@ enum Message {
     /// Open the Runs page on the running workflow's step wizard.
     ShowWorkflowRun,
     RunHow(RunHow),
-    RunPlace(PlaceChoice),
     /// Add or remove a folder from the open task's sources; the nil id is "no folder".
     ToggleSource(Uuid),
     RunWorkflow(Choice),
@@ -486,6 +509,8 @@ enum Message {
     AddResource,
     BrowseResource,
     ResourcePicked(Option<PathBuf>),
+    CheckEditor,
+    EditorDetected(connect::ToolStatus),
     HostsDetected(Vec<HostStatus>),
     TestHost(Host),
     HostTested(HostStatus),
@@ -511,6 +536,8 @@ enum Message {
     ToggleServiceSkill(String, bool),
     ToggleMcpServer(String, bool),
     LeanContext(bool),
+    AvatarCharacter(&'static str),
+    AvatarColor(String),
     PromptPreview(bool),
     AgentPrompt(text_editor::Action),
     Model(String),
@@ -530,9 +557,6 @@ enum Message {
     CursorMoved(Point),
     Noop,
     Detected(Vec<ServiceStatus>),
-    AntigravityDetected(ToolStatus),
-    TestAntigravity,
-    AntigravityTested(ToolStatus),
     /// A service's path field changed: its key and the text.
     PathEdit(String, String),
     /// Use the typed path for this service key and look again.
@@ -549,6 +573,9 @@ enum Message {
     CreateIssue,
     AddSubtask,
     SaveIssue,
+    SetReminder(Option<DateTime<Utc>>),
+    /// Opens, changes or closes (`None`) the reminder picker.
+    RemindPicker(Option<ui::views::issues::Pick>),
     Advance(Uuid),
     Start,
     SaveAgent,
@@ -569,6 +596,7 @@ enum Message {
     AttachPicked(Vec<PathBuf>),
     FileDropped(PathBuf),
     Schedule,
+    ScheduleBody(text_editor::Action),
     ToggleSchedule(Uuid),
     ReadNotices,
     Execute(Command),
@@ -583,6 +611,7 @@ enum Message {
     OpenEditor(PathBuf),
     Markdown(bool),
     Link(String),
+    Docs(docs::Msg),
     Dark(bool),
     Notifications(bool),
     Backup,
@@ -613,7 +642,6 @@ impl Wise {
                 agent: None,
                 assigned_agent: None,
                 run_how: RunHow::default(),
-                run_place: None,
                 run_workflow: None,
                 skill: None,
                 provider: Provider::Codex,
@@ -646,9 +674,9 @@ impl Wise {
                 ticks: 0,
                 flash_until: 0,
                 creating_project: false,
+                editing_project: None,
                 select_newest_project: false,
                 show_all: true,
-                projects_open: false,
                 drag: None,
                 drop_lane: None,
                 drop_before: None,
@@ -658,9 +686,6 @@ impl Wise {
                 testing: None,
                 hosts: remembered_hosts(&prefs),
                 path_drafts: HashMap::new(),
-                antigravity: None,
-                antigravity_test: prefs.state("antigravity").map(saved_connection),
-                testing_antigravity: false,
                 catalog: vec![],
                 testing_host: None,
                 resource_kind: ResourceKind::Folder,
@@ -678,10 +703,15 @@ impl Wise {
                 show_workflow: false,
                 boards: boards::State::remembered(&prefs),
                 prefs,
-                inbox_tab: InboxTab::Unread,
+                inbox_tab: InboxTab::All,
                 settings_tab: SettingsTab::General,
+                docs: Default::default(),
+                editor: None,
                 hover: HashMap::new(),
                 mcp: vec![],
+                connectors: None,
+                usage: Default::default(),
+                usage_scanned: None,
                 plugins: vec![],
                 manage_loaded: (false, false),
                 mcp_provider: Provider::Claude,
@@ -693,6 +723,7 @@ impl Wise {
                     .easing(Easing::EaseOutCubic),
                 now: Instant::now(),
                 creating_issue: false,
+                creating_schedule: false,
                 cal_open: false,
                 cal_month: first_of_month(Utc::now().date_naive()),
                 files: Default::default(),
@@ -741,8 +772,15 @@ impl Wise {
         } else {
             Subscription::none()
         };
+        // Notes change outside Wise, so the open Documents page keeps itself up to date.
+        let documents = if self.page == Page::Documents {
+            iced::time::every(Duration::from_secs(3)).map(|_| Message::Docs(docs::Msg::Sync))
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             frames,
+            documents,
             pointer,
             self.wf.subscription(),
             self.sessions.subscription(),
@@ -772,6 +810,22 @@ impl Wise {
         )
     }
     fn update(&mut self, message: Message) -> Task<Message> {
+        // Opening a page that shows tokens re-reads them; a snapshot does when a run has finished.
+        if matches!(message, Message::Page(Page::Overview | Page::Runs)) {
+            self.usage_scanned = None;
+        }
+        let scan = matches!(
+            message,
+            Message::Snapshot(Ok(_)) | Message::Page(Page::Overview | Page::Runs)
+        );
+        let task = self.handle(message);
+        if scan {
+            Task::batch([task, self.scan_usage()])
+        } else {
+            task
+        }
+    }
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick => {
                 self.ticks += 1;
@@ -967,11 +1021,16 @@ impl Wise {
                     Ok(()) => {
                         self.status = "Saved locally".into();
                         self.flash_until = self.ticks + 4;
+                        if std::mem::take(&mut self.creating_schedule) {
+                            self.form.schedule_title.clear();
+                            self.form.schedule_body = text_editor::Content::new();
+                        }
                         if std::mem::take(&mut self.creating_issue) {
                             self.form.title.clear();
                             self.form.body = text_editor::Content::new();
                             self.form.labels.clear();
                             self.form.due.clear();
+                            self.form.remind = None;
                             self.cal_open = false;
                             self.close_modal();
                         }
@@ -986,7 +1045,7 @@ impl Wise {
                             self.form.name.clear();
                             self.form.color.clear();
                             self.form.body = text_editor::Content::new();
-                            self.select_newest_project = true;
+                            self.select_newest_project = self.editing_project.take().is_none();
                             if self.modal_kind == ModalKind::Project {
                                 self.close_modal();
                             }
@@ -1002,6 +1061,7 @@ impl Wise {
                     Err(e) => {
                         let lost = std::mem::take(&mut self.files).len();
                         self.creating_issue = false;
+                        self.creating_schedule = false;
                         self.adding_label = false;
                         self.creating_project = false;
                         self.adding_resource = false;
@@ -1029,33 +1089,9 @@ impl Wise {
                 self.error.clear();
                 match page {
                     Page::Workflows => return self.workflows_opened(),
+                    Page::Documents => return self.docs_opened(),
                     Page::BoardSync => return self.boards_opened(),
-                    Page::Runs => {
-                        if self.run.is_none() && self.wf.history.is_none() && !self.show_workflow {
-                            // Open the newest run, whether it was a workflow or a single agent.
-                            let agent = self.snapshot.runs.last().map(|r| (r.started_at, r.id));
-                            let flow = self
-                                .snapshot
-                                .workflow_runs
-                                .iter()
-                                .max_by_key(|r| r.started_at)
-                                .map(|r| (r.started_at, r.id));
-                            match (agent, flow) {
-                                (Some((at, _)), Some((flow_at, id))) if flow_at > at => {
-                                    return self.workflow_update(workflows::Msg::OpenHistory(id));
-                                }
-                                (None, Some((_, id))) => {
-                                    return self.workflow_update(workflows::Msg::OpenHistory(id));
-                                }
-                                (Some((_, id)), _) => {
-                                    let events = self.update(Message::SelectRun(id));
-                                    let diff = self.update(Message::Diff);
-                                    return Task::batch([events, diff]);
-                                }
-                                (None, None) => {}
-                            }
-                        }
-                    }
+                    Page::Runs => return self.open_latest_run(),
                     Page::Agents => {
                         let _ = self.update(Message::NewAgent);
                         return Task::batch([
@@ -1065,7 +1101,11 @@ impl Wise {
                     }
                     Page::Mcp | Page::Plugins => return self.load_manage(),
                     Page::Settings if self.settings_tab == SettingsTab::Services => {
-                        return Task::batch([self.detect_services(), self.boards_opened()]);
+                        return Task::batch([
+                            self.detect_services(),
+                            self.boards_opened(),
+                            self.docs_check(),
+                        ]);
                     }
                     Page::Skills => {
                         let _ = self.update(Message::NewSkill);
@@ -1120,17 +1160,23 @@ impl Wise {
                     self.issue = None;
                     self.form.title.clear();
                     self.form.body = text_editor::Content::new();
+                    // A new task must not inherit these from the last one opened.
+                    self.form.labels.clear();
+                    self.form.due.clear();
+                    self.form.remind = None;
+                    self.form.picker = None;
+                    self.cal_open = false;
                     return Task::none();
                 }
                 if let Some(issue) = self.snapshot.issues.iter().find(|i| i.id == id) {
                     self.issue = Some(id);
-                    self.run_place = None;
                     self.form.title = issue.title.clone();
                     self.form.body = text_editor::Content::with_text(&issue.description);
                     self.form.labels = issue.labels.clone();
                     self.form.note.clear();
                     self.form.subtask.clear();
                     self.cal_open = false;
+                    self.form.picker = None;
                     self.form.due = issue.due_at.map(|d| d.to_rfc3339()).unwrap_or_default();
                     self.assigned_agent = issue
                         .agent_id
@@ -1188,7 +1234,7 @@ impl Wise {
                 "model" => self.form.model = value,
                 "skill_filter" => self.form.skill_filter = value,
                 "skills_search" => self.form.skills_search = value,
-                "schedule_search" => self.form.schedule_search = value,
+                "schedule_title" => self.form.schedule_title = value,
                 "interval_count" => {
                     self.form.interval_count = value;
                     self.sync_interval();
@@ -1259,52 +1305,6 @@ impl Wise {
                     .collect();
                 self.persist_services();
             }
-            Message::AntigravityDetected(status) => self.antigravity = Some(status),
-            Message::TestAntigravity => {
-                if !self.testing_antigravity {
-                    self.testing_antigravity = true;
-                    let path = self.custom_path("antigravity");
-                    return Task::perform(
-                        async move {
-                            connect::detect_tool(&connect::ANTIGRAVITY, path.as_deref()).await
-                        },
-                        Message::AntigravityTested,
-                    );
-                }
-            }
-            Message::AntigravityTested(status) => {
-                self.testing_antigravity = false;
-                // Starting and printing a version is all this proves; it cannot tell if the user is signed in.
-                let result = match (&status.path, status.version.is_empty()) {
-                    (Some(_), false) => Connection::Connected,
-                    (Some(_), true) => Connection::Failed(
-                        "It started but printed no version. Run it once in a terminal.".into(),
-                    ),
-                    (None, _) => Connection::NotInstalled,
-                };
-                let path = status.path.as_ref().map(|p| p.display().to_string());
-                match &result {
-                    Connection::Connected | Connection::Failed(_) => self.prefs.remember(
-                        "antigravity",
-                        SavedState {
-                            ok: result == Connection::Connected,
-                            path: path.unwrap_or_default(),
-                            version: status.version.clone(),
-                            message: match &result {
-                                Connection::Failed(m) => m.clone(),
-                                _ => String::new(),
-                            },
-                            ..Default::default()
-                        },
-                    ),
-                    _ => self.prefs.forget("antigravity"),
-                }
-                if let Err(e) = self.prefs.save(self.engine.root()) {
-                    self.error = e;
-                }
-                self.antigravity_test = Some(result);
-                self.antigravity = Some(status);
-            }
             Message::PathEdit(key, value) => {
                 self.path_drafts.insert(key, value);
             }
@@ -1317,9 +1317,6 @@ impl Wise {
                 // The old results belonged to the old path.
                 self.services.clear();
                 self.hosts.clear();
-                self.antigravity = None;
-                self.antigravity_test = None;
-                self.prefs.forget("antigravity");
                 self.rechecking = true;
                 return self.detect_services();
             }
@@ -1349,6 +1346,13 @@ impl Wise {
                 }
             }
             Message::LeanContext(on) => self.form.lean_context = on,
+            Message::AvatarCharacter(character) => {
+                self.form.avatar.character = character.into();
+                if self.form.avatar.color.is_empty() {
+                    self.form.avatar.color = PROJECT_COLORS[0].into();
+                }
+            }
+            Message::AvatarColor(color) => self.form.avatar.color = color,
             Message::ToggleMcpServer(name, enabled) => {
                 self.form.mcp_servers.retain(|n| *n != name);
                 if enabled {
@@ -1374,6 +1378,13 @@ impl Wise {
             }
             Message::CreateProject => {
                 self.creating_project = true;
+                if let Some(project_id) = self.editing_project {
+                    return self.apply(Command::UpdateProject {
+                        project_id,
+                        name: self.form.name.clone(),
+                        description: self.form.body.text(),
+                    });
+                }
                 return self.apply(Command::CreateProject {
                     name: self.form.name.clone(),
                     description: self.form.body.text(),
@@ -1398,7 +1409,11 @@ impl Wise {
             Message::SettingsTab(tab) => {
                 self.settings_tab = tab;
                 if tab == SettingsTab::Services {
-                    return Task::batch([self.detect_services(), self.boards_opened()]);
+                    return Task::batch([
+                        self.detect_services(),
+                        self.boards_opened(),
+                        self.docs_check(),
+                    ]);
                 }
             }
             Message::Hover(key, on) => {
@@ -1416,19 +1431,31 @@ impl Wise {
                 self.mcp = list;
                 self.manage_loaded.0 = true;
             }
+            Message::ConnectorsLoaded(list) => self.connectors = Some(list),
+            Message::UsageLoaded(usage) => self.usage = usage,
             Message::PluginsLoaded(list) => {
                 self.plugins = list;
                 self.manage_loaded.1 = true;
             }
             Message::McpProvider(provider) => self.mcp_provider = provider,
             Message::McpFilter(filter) => self.mcp_filter = filter,
-            Message::ToggleProjects => {
-                self.projects_open = !self.projects_open;
-                return self.update(Message::Page(Page::Projects));
-            }
             Message::OpenProjectModal => {
                 self.error.clear();
+                // What an abandoned edit left in the form is not a new project's draft.
+                if self.editing_project.take().is_some() {
+                    self.form.name.clear();
+                    self.form.body = text_editor::Content::new();
+                }
                 self.open_modal(ModalKind::Project);
+            }
+            Message::EditProject(id) => {
+                if let Some(project) = self.snapshot.projects.iter().find(|p| p.id == id) {
+                    self.form.name = project.name.clone();
+                    self.form.body = text_editor::Content::with_text(&project.description);
+                    self.editing_project = Some(id);
+                    self.error.clear();
+                    self.open_modal(ModalKind::Project);
+                }
             }
             Message::OpenMcpModal => {
                 self.error.clear();
@@ -1439,8 +1466,9 @@ impl Wise {
                 // Clearing shows "Checking…" so the click visibly does something.
                 self.services.clear();
                 self.hosts.clear();
+                self.editor = None;
                 self.rechecking = true;
-                return self.detect_services();
+                return Task::batch([self.detect_services(), self.docs_check()]);
             }
             Message::BrowseBackup => {
                 return Task::perform(
@@ -1496,6 +1524,11 @@ impl Wise {
                     self.form.resource_location = path.display().to_string();
                 }
             }
+            Message::CheckEditor => {
+                self.editor = None;
+                return self.detect_editor();
+            }
+            Message::EditorDetected(found) => self.editor = Some(found),
             Message::HostsDetected(found) => {
                 // Keep a finished test result when a plain re-detection arrives.
                 self.hosts = found
@@ -1670,6 +1703,9 @@ impl Wise {
                 });
             }
             Message::CreateIssue => {
+                if self.unset_reminder() {
+                    return Task::none();
+                }
                 if let Some(project_id) = self.project {
                     self.creating_issue = true;
                     return self.apply(Command::CreateIssue {
@@ -1677,13 +1713,29 @@ impl Wise {
                         title: self.form.title.clone(),
                         description: self.form.body.text(),
                         due_at: self.due_value(),
+                        remind_at: self.form.remind,
                         labels: self.form.labels.clone(),
                     });
                 } else {
                     self.error = "Create a project first".into();
                 }
             }
+            Message::SetReminder(at) => {
+                // `apply` drops a command while busy; keep what was typed.
+                if self.issue.is_some() && self.busy {
+                    return Task::none();
+                }
+                self.form.picker = None;
+                match self.issue {
+                    Some(issue_id) => return self.apply(Command::SetReminder { issue_id, at }),
+                    None => self.form.remind = at,
+                }
+            }
+            Message::RemindPicker(pick) => self.form.picker = pick,
             Message::SaveIssue => {
+                if self.unset_reminder() {
+                    return Task::none();
+                }
                 if let Some(mut issue) = self.current_issue().cloned() {
                     issue.title = self.form.title.clone();
                     issue.description = self.form.body.text();
@@ -1699,7 +1751,6 @@ impl Wise {
                 }
             }
             Message::RunHow(how) => self.run_how = how,
-            Message::RunPlace(choice) => self.run_place = Some(choice.id),
             Message::ToggleSource(id) => {
                 let Some(issue) = self.current_issue().cloned() else {
                     return Task::none();
@@ -1754,7 +1805,7 @@ impl Wise {
                 return self.workflow_update(workflows::Msg::Start);
             }
             Message::OpenEditor(folder) => {
-                if let Err(error) = workflows::open_in_editor(&folder, None) {
+                if let Err(error) = workflows::open_in_editor(&folder, None, self.prefs.path("code")) {
                     self.error = error;
                 }
             }
@@ -1766,7 +1817,7 @@ impl Wise {
                     // terminal run or a workflow.
                     let resource_id = issue
                         .as_ref()
-                        .map_or_else(|| self.place_for(project), |i| self.issue_places(i).0);
+                        .map_or_else(|| self.default_place(project), |i| self.issue_places(i).0);
                     if let Some(message) = self.folder_conflict(project, resource_id) {
                         self.error = message;
                         return Task::none();
@@ -1795,6 +1846,7 @@ impl Wise {
                     self.form.service_skills = a.service_skills.clone();
                     self.form.mcp_servers = a.mcp_servers.clone();
                     self.form.lean_context = a.lean_context;
+                    self.form.avatar = a.avatar.clone();
                     self.form.skill_ids = a.skill_ids.clone();
                 }
             }
@@ -1810,6 +1862,7 @@ impl Wise {
                 self.form.executable = self.executable_for(self.provider);
                 self.form.args = "[]".into();
                 self.form.lean_context = false;
+                self.form.avatar = Default::default();
                 self.form.model.clear();
                 self.form.agent_prompt = text_editor::Content::new();
                 self.prompt_preview = false;
@@ -1830,13 +1883,18 @@ impl Wise {
                     id: self.agent.unwrap_or_else(Uuid::new_v4),
                     name: self.form.name.clone(),
                     provider: self.provider,
-                    executable: self.form.executable.clone(),
+                    // A known service names its own program; only other CLIs are typed.
+                    executable: match self.provider {
+                        Provider::Codex | Provider::Claude => self.executable_for(self.provider),
+                        _ => self.form.executable.clone(),
+                    },
                     arguments,
                     model: self.form.model.clone(),
                     prompt: self.form.agent_prompt.text().trim().to_owned(),
                     service_skills: self.form.service_skills.clone(),
                     mcp_servers: self.form.mcp_servers.clone(),
                     lean_context: self.form.lean_context && self.provider == Provider::Claude,
+                    avatar: self.form.avatar.clone(),
                     skill_ids: self.form.skill_ids.clone(),
                 }));
             }
@@ -1990,31 +2048,27 @@ impl Wise {
                 self.cal_open = false;
             }
             Message::Schedule => {
-                if let (Some(issue_id), Some(agent_id)) = (self.issue, self.assigned_agent) {
-                    match self.form.interval.parse::<u32>() {
-                        Ok(minutes) if minutes > 0 => {
-                            return self.apply(Command::SaveSchedule(Schedule {
-                                id: Uuid::new_v4(),
-                                issue_id,
-                                agent_id,
-                                interval_minutes: minutes,
-                                next_at: Utc::now() + chrono::Duration::minutes(i64::from(minutes)),
-                                enabled: true,
-                                missed: 0,
-                                resource_id: self.place_for(
-                                    self.current_issue()
-                                        .map(|i| i.project_id)
-                                        .unwrap_or_default(),
-                                ),
-                            }));
-                        }
-                        _ => {
-                            self.error =
-                                "Enter how often it repeats, as a whole number above zero".into()
-                        }
+                let (Some(project_id), Some(agent_id)) = (self.project, self.assigned_agent) else {
+                    self.error = "Choose a project and an agent".into();
+                    return Task::none();
+                };
+                match self.form.interval.parse::<u32>() {
+                    Ok(interval_minutes) if interval_minutes > 0 => {
+                        self.creating_schedule = !self.busy;
+                        return self.apply(Command::CreateSchedule {
+                            project_id,
+                            title: self.form.schedule_title.clone(),
+                            description: self.form.schedule_body.text(),
+                            agent_id,
+                            interval_minutes,
+                        });
+                    }
+                    _ => {
+                        self.error = "Enter how often it repeats, as a whole number above zero".into()
                     }
                 }
             }
+            Message::ScheduleBody(action) => self.form.schedule_body.perform(action),
             Message::ToggleSchedule(id) => {
                 if let Some(mut s) = self.snapshot.schedules.iter().find(|s| s.id == id).cloned() {
                     s.enabled = !s.enabled;
@@ -2157,6 +2211,7 @@ impl Wise {
                 self.markdown = enabled;
                 self.rebuild_transcript();
             }
+            Message::Docs(msg) => return self.docs_update(msg),
             Message::Link(url) => {
                 self.status = format!("Link: {url} — copy from transcript to open externally")
             }
@@ -2388,18 +2443,19 @@ impl Wise {
         label: &'a str,
         key: String,
         action: Message,
-    ) -> Element<'a, Message> {
+    ) -> widget::Button<'a, Message> {
         let armed = self.confirm.as_deref() == Some(key.as_str());
         let message = if armed { action } else { Message::Confirm(key) };
         button(text(if armed { "Confirm?" } else { label }))
             .on_press_maybe((!self.managing).then_some(message))
             .style(outline)
-            .into()
     }
     fn load_manage(&self) -> Task<Message> {
         Task::batch([
             Task::perform(manage::list_mcp(), Message::McpLoaded),
             Task::perform(manage::list_plugins(), Message::PluginsLoaded),
+            // Its own task: the CLI health-checks every server, which takes a while.
+            Task::perform(manage::list_connectors(), Message::ConnectorsLoaded),
         ])
     }
     fn hover_t(&self, key: &str) -> f32 {
@@ -2448,14 +2504,15 @@ impl Wise {
                 },
                 Message::HostsDetected,
             ),
-            Task::perform(
-                {
-                    let path = self.custom_path("antigravity");
-                    async move { connect::detect_tool(&connect::ANTIGRAVITY, path.as_deref()).await }
-                },
-                Message::AntigravityDetected,
-            ),
+            self.detect_editor(),
         ])
+    }
+    fn detect_editor(&self) -> Task<Message> {
+        let custom = self.custom_path("code");
+        Task::perform(
+            async move { connect::detect_tool("code", custom.as_deref()).await },
+            Message::EditorDetected,
+        )
     }
     /// The user's own path for a service, when they set one.
     fn custom_path(&self, key: &str) -> Option<String> {
@@ -2540,6 +2597,14 @@ impl Wise {
             .ok()
             .map(|d| d.date_naive())
     }
+    /// A picked time that was never set would be dropped without a word.
+    fn unset_reminder(&mut self) -> bool {
+        let unset = self.form.picker.is_some();
+        if unset {
+            self.error = "Press Set reminder, or close the picker".into();
+        }
+        unset
+    }
     fn due_value(&self) -> Option<DateTime<Utc>> {
         self.form.due.parse().ok()
     }
@@ -2569,6 +2634,80 @@ impl Wise {
                 .to_string(),
             Err(_) => String::new(),
         };
+    }
+    /// Reads token usage off the UI thread. Runs that edited a folder in place are left out:
+    /// your own sessions in that folder would be counted as theirs.
+    fn scan_usage(&mut self) -> Task<Message> {
+        let runs = &self.snapshot.runs;
+        let flows = &self.snapshot.workflow_runs;
+        let finished = runs.iter().filter(|r| r.finished_at.is_some()).count()
+            + flows.iter().filter(|r| r.finished_at.is_some()).count();
+        if self.usage_scanned.replace(finished) == Some(finished) {
+            return Task::none();
+        }
+        let dirs: Vec<(Uuid, Vec<PathBuf>)> = runs
+            .iter()
+            .filter(|r| !r.in_place && r.input_tokens + r.output_tokens == 0)
+            .map(|r| (r.id, &r.worktree, &r.workdir))
+            .chain(
+                flows
+                    .iter()
+                    .filter(|r| !r.in_place)
+                    .map(|r| (r.id, &r.worktree, &r.workdir)),
+            )
+            .map(|(id, tree, sub)| (id, std::iter::once(tree).chain(sub).cloned().collect()))
+            .collect();
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || wise_runtime::usage::of_dirs(&home, &dirs))
+                    .await
+                    .unwrap_or_default()
+            },
+            Message::UsageLoaded,
+        )
+    }
+    /// A run's `(input, output)` tokens: as it reported them, else as the CLI logged them.
+    fn tokens_of(&self, run: &Run) -> (u64, u64) {
+        match (run.input_tokens, run.output_tokens) {
+            (0, 0) => self.usage.get(&run.id).copied().unwrap_or_default(),
+            reported => reported,
+        }
+    }
+    /// Shows the newest run, whether it was a workflow or a single agent. Links to one
+    /// particular run do not come through here, so they keep their own choice.
+    fn open_latest_run(&mut self) -> Task<Message> {
+        if self.wf.starting {
+            return self.update(Message::ShowWorkflowRun);
+        }
+        let live = self.wf.run.as_ref().map(|r| (r.record.started_at, r.record.id));
+        let flow = self
+            .snapshot
+            .workflow_runs
+            .iter()
+            .map(|r| (r.started_at, r.id))
+            .chain(live)
+            .max();
+        let agent = self.snapshot.runs.iter().map(|r| (r.started_at, r.id)).max();
+        match flow {
+            Some((at, id)) if agent.is_none_or(|(agent_at, _)| at > agent_at) => {
+                if live.is_some_and(|(_, live_id)| live_id == id) {
+                    self.update(Message::ShowWorkflowRun)
+                } else {
+                    self.workflow_update(workflows::Msg::OpenHistory(id))
+                }
+            }
+            _ => match agent {
+                Some((_, id)) => {
+                    let events = self.update(Message::SelectRun(id));
+                    let diff = self.update(Message::Diff);
+                    Task::batch([events, diff])
+                }
+                None => Task::none(),
+            },
+        }
     }
     fn open_modal(&mut self, kind: ModalKind) {
         self.now = Instant::now();
@@ -2661,43 +2800,9 @@ impl Wise {
             .iter()
             .filter(|i| {
                 self.in_scope(i)
-                    && (format!(
-                        "{} {} {} {}",
-                        i.number,
-                        i.title,
-                        i.description,
-                        i.labels.join(" ")
-                    )
-                    .to_lowercase()
-                    .contains(&search))
+                    && matches_search(i, &search)
             })
             .collect()
-    }
-    /// The folders a run of this project can work in, plus the private scratch folder.
-    fn place_choices(&self, project: Uuid) -> Vec<PlaceChoice> {
-        let mut out = vec![];
-        if let Some(p) = self.snapshot.projects.iter().find(|p| p.id == project) {
-            for r in p
-                .resources
-                .iter()
-                .filter(|r| r.kind == ResourceKind::Folder)
-            {
-                let how = if git_folder(&r.location) {
-                    "Git, isolated copy"
-                } else {
-                    "edited directly"
-                };
-                out.push(PlaceChoice {
-                    id: Some(r.id),
-                    label: format!("{} · {how}", r.title),
-                });
-            }
-        }
-        out.push(PlaceChoice {
-            id: None,
-            label: "No folder · private scratch space".into(),
-        });
-        out
     }
     /// The folder a run starts in unless the user picks another: the project's first Git folder,
     /// else its first folder, else scratch space.
@@ -2793,16 +2898,6 @@ impl Wise {
             Some((main, rest)) => (Some(*main), rest.to_vec()),
             None if issue.resource_ids.contains(&Uuid::nil()) => (None, vec![]),
             None => (self.default_place(project.id), vec![]),
-        }
-    }
-    /// The user's choice if it still belongs to the project, otherwise the default.
-    fn place_for(&self, project: Uuid) -> Option<Uuid> {
-        match self.run_place {
-            Some(None) => None,
-            Some(Some(id)) if self.place_choices(project).iter().any(|c| c.id == Some(id)) => {
-                Some(id)
-            }
-            _ => self.default_place(project),
         }
     }
     fn field<'a>(
@@ -3052,6 +3147,32 @@ impl Wise {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_card_switch_keeps_the_open_sync_form_in_step() {
+        use wise_domain::{BoardConnection, BoardKind};
+        let (_tmp, mut app) = app();
+        let project = Uuid::new_v4();
+        app.snapshot.boards.push(BoardConnection {
+            id: Uuid::new_v4(),
+            kind: BoardKind::Trello,
+            project_id: project,
+            scope: String::new(),
+            daily_minutes: Some(540),
+            enabled: true,
+            next_at: None,
+            last: None,
+        });
+        let _ = app.boards_update(boards::Msg::Edit(BoardKind::Trello, project));
+        app.busy = true;
+        let _ = app.boards_update(boards::Msg::Toggle(BoardKind::Trello, project));
+        assert!(app.boards.form_enabled(BoardKind::Trello));
+        app.busy = false;
+        let _ = app.boards_update(boards::Msg::Toggle(BoardKind::Trello, project));
+        assert!(!app.boards.form_enabled(BoardKind::Trello));
+        assert!(app.busy, "the switch is being saved");
+    }
+
     fn app() -> (tempfile::TempDir, Wise) {
         let tmp = tempfile::tempdir().unwrap();
         let engine = Engine::open(tmp.path().into(), tokio::runtime::Handle::current()).unwrap();
@@ -3068,11 +3189,13 @@ mod tests {
             labels: vec![],
             agent_id: None,
             due_at: None,
+            remind_at: None,
             created_at: Utc::now(),
             position: 0.0,
             external: None,
             parent_id: None,
             resource_ids: vec![],
+            scheduled: false,
         };
         app.project = Some(project);
         app.snapshot.issues.push(issue);
@@ -3170,6 +3293,51 @@ mod tests {
         let _ = app.update(Message::Page(Page::Runs));
         assert_eq!(app.run, Some(run.id));
         assert_eq!(app.page, Page::Runs);
+    }
+
+    #[tokio::test]
+    async fn editing_a_project_fills_the_form_and_does_not_leak_into_a_new_one() {
+        let (_tmp, mut app) = app();
+        let id = Uuid::new_v4();
+        let name = "Shop".to_owned();
+        app.snapshot.projects = vec![Project {
+            id,
+            name: name.clone(),
+            description: String::new(),
+            color: String::new(),
+            repository: None,
+            resources: vec![],
+            created_at: Utc::now(),
+        }];
+        let _ = app.update(Message::EditProject(id));
+        assert_eq!(app.editing_project, Some(id));
+        assert_eq!(app.form.name, name);
+        let _ = app.update(Message::CloseModal);
+        let _ = app.update(Message::OpenProjectModal);
+        assert_eq!(app.editing_project, None);
+        assert!(app.form.name.is_empty());
+    }
+
+    #[tokio::test]
+    async fn opening_runs_shows_the_newest_one_whatever_was_picked_before() {
+        let (_tmp, mut app) = app();
+        let run = |minutes: i64| {
+            let id = Uuid::new_v4();
+            let at = Utc::now() - chrono::Duration::minutes(minutes);
+            serde_json::from_value::<Run>(serde_json::json!({
+                "id": id, "issue_id": id, "agent_id": id, "provider": "Fixture",
+                "state": "Completed", "prompt": "", "worktree": "/w", "base_commit": "",
+                "started_at": at, "finished_at": null, "session_id": null,
+                "pid": null, "error": null, "input_tokens": 0, "output_tokens": 0
+            }))
+            .unwrap()
+        };
+        let (newest, older) = (run(1), run(60));
+        app.snapshot.runs = vec![newest.clone(), older.clone()];
+        let _ = app.update(Message::SelectRun(older.id));
+        let _ = app.update(Message::Page(Page::Board));
+        let _ = app.update(Message::Page(Page::Runs));
+        assert_eq!(app.run, Some(newest.id));
     }
 
     #[tokio::test]
@@ -3494,6 +3662,33 @@ mod tests {
         assert!(app.modal_open && app.issue.is_none(), "blank form");
         let _ = app.update(Message::Page(Page::Overview));
         assert!(!app.modal_open, "leaving the page closes it");
+    }
+
+    #[tokio::test]
+    async fn a_new_issue_starts_blank_after_one_with_details_was_open() {
+        let (_tmp, mut app) = app();
+        let issue = &mut app.snapshot.issues[0];
+        let id = issue.id;
+        issue.labels = vec!["bug".into()];
+        issue.due_at = Some(Utc::now());
+        let _ = app.update(Message::OpenIssue(id));
+        app.cal_open = true;
+        let _ = app.update(Message::NewIssue);
+        assert!(app.form.labels.is_empty() && app.form.due.is_empty() && !app.cal_open);
+        // With no task open, a picked reminder waits in the form for Create.
+        let at = Some(Utc::now());
+        let _ = app.update(Message::SetReminder(at));
+        assert_eq!(app.form.remind, at);
+        app.form.title = "New".into();
+        let pick = ui::views::issues::Pick::at_time(chrono::NaiveDateTime::default());
+        let _ = app.update(Message::RemindPicker(Some(pick)));
+        let _ = app.update(Message::CreateIssue);
+        assert!(!app.creating_issue && app.error.starts_with("Press Set"));
+        // Midnight and noon are 12 AM and 12 PM.
+        assert_eq!((pick.hour, pick.pm), (12, false));
+        assert_eq!(pick.time_of_day(), (0, 0));
+        let noon = ui::views::issues::Pick { pm: true, ..pick };
+        assert_eq!(noon.time_of_day(), (12, 0));
     }
 
     #[tokio::test]
@@ -3909,6 +4104,7 @@ mod tests {
                 service_skills: app.form.service_skills.clone(),
                 mcp_servers: app.form.mcp_servers.clone(),
                 lean_context: false,
+                avatar: Default::default(),
                 skill_ids: vec![],
             }))
             .await
@@ -4039,26 +4235,10 @@ mod tests {
         let id = project.id;
         app.snapshot.projects = vec![project];
 
-        // Untouched: the first Git folder wins over an earlier plain folder.
-        assert_eq!(app.place_for(id), Some(code.id));
-        let _ = app.update(Message::RunPlace(PlaceChoice {
-            id: Some(media.id),
-            label: String::new(),
-        }));
-        assert_eq!(app.place_for(id), Some(media.id));
-        let _ = app.update(Message::RunPlace(PlaceChoice {
-            id: None,
-            label: String::new(),
-        }));
-        assert_eq!(app.place_for(id), None, "No folder stays chosen");
-        // A choice that no longer belongs to the project falls back to the default.
-        app.run_place = Some(Some(Uuid::new_v4()));
-        assert_eq!(app.place_for(id), Some(code.id));
-        // The picker always ends with the scratch option, even with no folders.
-        assert_eq!(app.place_choices(id).last().unwrap().id, None);
+        // The first Git folder wins over an earlier plain folder.
+        assert_eq!(app.default_place(id), Some(code.id));
         app.snapshot.projects[0].resources.clear();
         assert_eq!(app.default_place(id), None);
-        assert_eq!(app.place_choices(id).len(), 1);
     }
 
     fn booted(tmp: &tempfile::TempDir) -> Wise {
@@ -4088,20 +4268,6 @@ mod tests {
         assert_eq!(claude.connection, Connection::Connected);
         assert_eq!(claude.path.as_deref(), Some(std::path::Path::new("/opt/claude")));
         assert_eq!(again.prefs.path("glab"), Some("/opt/glab"));
-    }
-
-    #[tokio::test]
-    async fn antigravity_check_is_connected_only_when_it_prints_a_version() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = booted(&tmp);
-        let tool = |version: &str| ToolStatus {
-            path: Some("/opt/agy".into()),
-            version: version.into(),
-        };
-        let _ = app.update(Message::AntigravityTested(tool("agy 1.0")));
-        assert_eq!(app.antigravity_test, Some(Connection::Connected));
-        let _ = app.update(Message::AntigravityTested(tool("")));
-        assert!(matches!(app.antigravity_test, Some(Connection::Failed(_))));
     }
 
     #[tokio::test]

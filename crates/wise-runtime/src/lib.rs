@@ -10,6 +10,7 @@ pub mod prefs;
 pub mod provider;
 pub mod sync;
 pub mod terminal;
+pub mod usage;
 pub mod workflow;
 
 /// Restore a portable database/attachment backup into a fresh data root.
@@ -131,6 +132,7 @@ impl Engine {
                     service_skills: vec![],
                     mcp_servers: vec![],
                     lean_context: false,
+                    avatar: Default::default(),
                     skill_ids: vec![],
                 };
                 store.put("agent", a.id, &a)?;
@@ -632,7 +634,7 @@ impl Engine {
         let mut child = command.spawn().map_err(|e| {
             Error(format!(
                 "Cannot launch {}: {e}. Install and authenticate the CLI outside Wise.",
-                agent.executable
+                agent.program()
             ))
         })?;
         let pid = child
@@ -758,6 +760,10 @@ impl Engine {
                         .db(move |s| s.notice(format!("Scheduler: {e}")))
                         .await;
                 }
+                // Printed, not noticed: a failure every few seconds would flood the Inbox.
+                if let Err(e) = engine.tick_reminders().await {
+                    eprintln!("Wise could not check reminders: {e}");
+                }
                 if let Err(e) = engine.tick_boards().await {
                     let _ = engine
                         .db(move |s| s.notice(format!("Board sync scheduler: {e}")))
@@ -765,6 +771,15 @@ impl Engine {
                 }
             }
         });
+    }
+    async fn tick_reminders(&self) -> Result<()> {
+        let fired = self.db(|s| s.fire_reminders(Utc::now())).await?;
+        if !fired.is_empty() && self.snapshot().await?.settings.notifications {
+            for message in fired {
+                let _ = tokio::time::timeout(Duration::from_secs(3), notify(&message)).await;
+            }
+        }
+        Ok(())
     }
     pub async fn tick_schedules(&self) -> Result<()> {
         let _guard = self.0.schedule_gate.lock().await;

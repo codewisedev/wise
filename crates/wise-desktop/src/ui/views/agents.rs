@@ -1,9 +1,58 @@
 //! The agents view.
 use crate::ui::components::*;
+use crate::workflows_view::node_style;
 use crate::*;
 use iced::widget::{column, row};
 
 impl Wise {
+    /// The ten characters in the chosen colour; "Initials" for plain letters, all in the chosen colour.
+    fn avatar_picker(&self) -> Element<'_, Message> {
+        let avatar = &self.form.avatar;
+        let color = if avatar.color.is_empty() {
+            PROJECT_COLORS[0]
+        } else {
+            &avatar.color
+        };
+        let choice = |character: &'static str, picture: Element<'static, Message>, label| {
+            let selected = avatar.character == character;
+            button(
+                column![picture, text(label).size(11)]
+                    .spacing(4)
+                    .align_x(iced::Center),
+            )
+            .on_press(Message::AvatarCharacter(character))
+            .padding(6)
+            .style(node_style(selected))
+        };
+        let mut all = row![choice(
+            "",
+            face(
+                &self.form.name,
+                &wise_domain::Avatar {
+                    character: String::new(),
+                    color: avatar.color.clone(),
+                },
+                44.0
+            ),
+            "Initials"
+        )]
+        .spacing(8);
+        for character in crate::avatar::CHARACTERS {
+            let shown = wise_domain::Avatar {
+                character: character.into(),
+                color: color.into(),
+            };
+            all = all.push(choice(character, face(character, &shown, 44.0), character));
+        }
+        column![
+            text("Avatar").size(13),
+            all.wrap(),
+            swatches(&avatar.color, Message::AvatarColor),
+        ]
+        .spacing(8)
+        .into()
+    }
+
     pub(crate) fn service_line(&self, provider: Provider) -> Element<'_, Message> {
         let (label, level) = match self.service(provider).map(|s| &s.connection) {
             Some(Connection::Connected) => ("Detected and connected", Tone::Good),
@@ -29,6 +78,33 @@ impl Wise {
             .map(String::as_str)
             .or_else(|| self.prefs.path(key))
             .unwrap_or_default()
+    }
+    fn vscode_card(&self) -> Element<'_, Message> {
+        static FOUND: Connection = Connection::Connected;
+        static MISSING: Connection = Connection::NotInstalled;
+        static SILENT: std::sync::LazyLock<Connection> = std::sync::LazyLock::new(|| {
+            Connection::Failed("It did not answer `--version`.".into())
+        });
+        // `--version` is the whole check: an editor has no sign-in for Wise to test.
+        let status = self.editor.as_ref().map(|e| {
+            let connection = match (&e.path, e.version.is_empty()) {
+                (None, _) => &MISSING,
+                (Some(_), true) => &SILENT,
+                (Some(_), false) => &FOUND,
+            };
+            (connection, e.path.as_deref(), e.version.as_str())
+        });
+        service_card(
+            "VS Code".into(),
+            "code",
+            status,
+            String::new(),
+            self.editor.is_none(),
+            self.editor.is_some(),
+            Some(Message::CheckEditor),
+            "code",
+            self.path_text("code"),
+        )
     }
     pub(crate) fn services_view(&self) -> Element<'_, Message> {
         let mut page = column![
@@ -81,33 +157,21 @@ impl Wise {
             ));
         }
         page = page
+            .push(text("Documents").size(12).font(BOLD).style(muted_text))
+            .push(
+                text("Wise reads and writes the notes in your Obsidian vault folder; nothing leaves this computer.")
+                    .size(12)
+                    .style(muted_text),
+            )
+            .push(self.obsidian_service());
+        page = page
             .push(text("Editors").size(12).font(BOLD).style(muted_text))
             .push(
                 text("The check runs `--version`: it shows the program starts, not that you are signed in.")
                     .size(12)
                     .style(muted_text),
             );
-        static FOUND: Connection = Connection::Detected;
-        static MISSING: Connection = Connection::NotInstalled;
-        let antigravity = self
-            .antigravity
-            .as_ref()
-            .map(|a| match (&self.antigravity_test, a.path.is_some()) {
-                (_, false) => (&MISSING, a),
-                (Some(tested), true) => (tested, a),
-                (None, true) => (&FOUND, a),
-            });
-        page = page.push(service_card(
-            "Antigravity".into(),
-            connect::ANTIGRAVITY[0],
-            antigravity.map(|(c, a)| (c, a.path.as_deref(), a.version.as_str())),
-            String::new(),
-            self.testing_antigravity,
-            !self.testing_antigravity,
-            Some(Message::TestAntigravity),
-            "antigravity",
-            self.path_text("antigravity"),
-        ));
+        page = page.push(self.vscode_card());
         page = page.push(self.boards_services());
         scrollable(page.padding(iced::Padding {
             right: 16.0,
@@ -119,7 +183,7 @@ impl Wise {
     pub(crate) fn agents_view(&self) -> Element<'_, Message> {
         let agents = self.agents();
         let selected = agents.iter().find(|c| Some(c.id) == self.agent).cloned();
-        let top = row![
+        let mut top = row![
             button("+ New agent")
                 .on_press(Message::NewAgent)
                 .padding([8, 16])
@@ -129,22 +193,36 @@ impl Wise {
                 .padding([8, 14])
                 .style(picker_style)
                 .menu_style(picker_menu),
+            iced::widget::Space::new().width(Fill),
         ]
-        .spacing(12);
+        .spacing(12)
+        .align_y(iced::Center);
+        if let Some(id) = self.agent {
+            top = top.push(
+                self.confirm_button(
+                    "Delete agent",
+                    format!("agent-delete-{id}"),
+                    Message::DeleteAgent(id),
+                )
+                .padding([8, 16]),
+            );
+        }
+        top = top.push(
+            button("Save agent")
+                .on_press(Message::SaveAgent)
+                .padding([8, 16])
+                .style(primary),
+        );
         let capability = self.provider.capabilities();
         let mut editor = column![
             text("Agent configuration").size(22),
             self.field("Agent name", &self.form.name, "name"),
+            self.avatar_picker(),
             pick_list(connect::SERVICES, Some(self.provider), Message::Provider)
                 .padding([8, 14])
                 .style(picker_style)
                 .menu_style(picker_menu),
             self.service_line(self.provider),
-            self.field(
-                "Executable name or absolute path",
-                &self.form.executable,
-                "executable"
-            ),
             self.model_picker(),
             self.prompt_editor(),
             text(format!(
@@ -155,6 +233,11 @@ impl Wise {
         ]
         .spacing(12);
         if matches!(self.provider, Provider::Custom | Provider::Acp) {
+            editor = editor.push(self.field(
+                "Executable name or absolute path",
+                &self.form.executable,
+                "executable",
+            ));
             editor=editor.push(self.field("Arguments as JSON array, e.g. [\"--print\"]",&self.form.args,"args")).push(text("Custom CLIs receive the prompt on stdin. Configure provider permissions in the CLI itself.").size(12));
         }
         if self.provider == Provider::Claude {
@@ -183,14 +266,10 @@ impl Wise {
             .width(Fill)
             .style(group_box),
         );
-        if let Some(id) = self.agent {
-            editor = editor.push(self.confirm_button(
-                "Delete agent",
-                format!("agent-delete-{id}"),
-                Message::DeleteAgent(id),
-            ));
-        }
-        editor=editor.push(button("Save agent").on_press(Message::SaveAgent).padding([8, 16]).style(primary)).push(text("Authenticate providers with their own CLI. Wise does not store provider credentials.").size(12));
+        editor = editor.push(
+            text("Authenticate providers with their own CLI. Wise does not store provider credentials.")
+                .size(12),
+        );
         column![
             top,
             scrollable(editor.padding(iced::Padding {

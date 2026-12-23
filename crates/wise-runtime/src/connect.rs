@@ -104,25 +104,13 @@ pub struct ToolStatus {
     pub version: String,
 }
 
-/// Antigravity ships its command as `agy` (and `antigravity` in older installs).
-pub const ANTIGRAVITY: [&str; 2] = ["agy", "antigravity"];
-
-pub async fn detect_tool(names: &[&str], custom: Option<&str>) -> ToolStatus {
-    let candidates: Vec<String> = match custom.map(str::trim).filter(|c| !c.is_empty()) {
-        Some(_) => vec![executable_for(names[0], custom)],
-        None => names.iter().map(|n| (*n).to_owned()).collect(),
+pub async fn detect_tool(name: &str, custom: Option<&str>) -> ToolStatus {
+    let path = find_in_path(&executable_for(name, custom));
+    let version = match &path {
+        Some(path) => version_of(path).await,
+        None => String::new(),
     };
-    let Some(path) = candidates.iter().find_map(|c| find_in_path(c)) else {
-        return ToolStatus {
-            path: None,
-            version: String::new(),
-        };
-    };
-    let version = version_of(&path).await;
-    ToolStatus {
-        path: Some(path),
-        version,
-    }
+    ToolStatus { path, version }
 }
 
 pub(crate) async fn version_of(path: &Path) -> String {
@@ -202,6 +190,7 @@ async fn ask(
         service_skills: vec![],
         mcp_servers: vec![],
         lean_context: false,
+        avatar: Default::default(),
         skill_ids: vec![],
     };
     let mut command = provider::invocation(&agent, None).map_err(|e| e.0)?;
@@ -296,17 +285,6 @@ mod tests {
             executable_for("claude", Some(&dir)),
             format!("{dir}/claude")
         );
-    }
-
-    #[tokio::test]
-    async fn a_cli_outside_path_is_found_through_the_users_own_path() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cli = script(tmp.path(), "agy", r#"echo "agy 9.9""#);
-        let found = detect_tool(&ANTIGRAVITY, Some(tmp.path().to_str().unwrap())).await;
-        assert_eq!(found.path.as_deref(), Some(cli.as_path()));
-        assert_eq!(found.version, "agy 9.9");
-        let missing = detect_tool(&["wise-no-such-tool-xyz"], None).await;
-        assert!(missing.path.is_none());
     }
 
     #[tokio::test]

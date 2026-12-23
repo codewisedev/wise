@@ -87,7 +87,7 @@ pub fn prepare_notes_dir(worktree: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Where an agent step is asked to leave a summary for the steps after it.
+/// Where an agent step is asked to leave its full result for the steps after it.
 pub fn notes_file(notes_dir: &Path, index: usize, name: &str) -> PathBuf {
     let slug: String = name
         .chars()
@@ -181,11 +181,15 @@ pub fn prompt(step: &Step, ctx: &Context) -> String {
     if let Some((index, name, true)) = ctx.previous
         && let Ok(result) = std::fs::read_to_string(notes_file(ctx.notes, index, name))
     {
-        let result: String = result.chars().take(MAX_RESULT_CHARS).collect();
+        let copied: String = result.chars().take(MAX_RESULT_CHARS).collect();
         text.push_str(&format!(
             "\n\n## Approved result of \"{name}\"\n{}\n",
-            result.trim()
+            copied.trim()
         ));
+        // The whole prompt is one command argument, so a long result cannot all be copied in.
+        if copied.len() < result.len() {
+            text.push_str("\n(Cut off here. Read the file above for the rest before you start.)\n");
+        }
     }
     text.push_str(&crate::place::extras_note(ctx.main_title, ctx.extras));
     if let Some(file) = ctx.review {
@@ -195,7 +199,7 @@ pub fn prompt(step: &Step, ctx: &Context) -> String {
         ));
     }
     text.push_str(&format!(
-        " Before you stop, write a short summary (about 60 lines at most) to {}: what you did or found, the decisions and why, the files you touched, and any open questions. The next step reads only this note, so do not restate the task.",
+        " Before you stop, write your complete result to {}. If you made a plan, put the whole plan there, every step and detail; otherwise everything you did or found, the decisions and why, the files you touched, and any open questions. Do not summarize or shorten it: later steps see this file, not your conversation. Do not restate the task.",
         notes.display()
     ));
     text
@@ -401,9 +405,15 @@ pub fn claude_launch(step: &Step, ctx: &Context) -> Result<Launch> {
 pub fn tool_launch(step: &Step, ctx: &Context) -> Launch {
     let marker = shell_quote(&exit_marker(ctx.run_dir, ctx.index).to_string_lossy());
     let script = format!(
-        "(\n{}\n)\ncode=$?\nprintf '%s' \"$code\" > {marker}\necho\necho \"[wise] {} exited with code $code\"\nexit $code",
+        "(\n{}\n) > >(tee -i {log}) 2>&1\ncode=$?\nprintf '%s' \"$code\" > {marker}\necho\necho \"[wise] {} exited with code $code\"\nexit $code",
         step.command.trim(),
         step.name.replace(['"', '$', '`', '\\'], ""),
+        // Kept for the run's history; the terminal's own text is gone once Wise closes.
+        log = shell_quote(
+            &output_file(ctx.run_dir, ctx.index)
+                .with_extension("log")
+                .to_string_lossy()
+        ),
     );
     Launch {
         program: "bash".into(),
@@ -494,6 +504,7 @@ mod tests {
             service_skills: vec![],
             mcp_servers: vec!["gitnexus".into()],
             lean_context: true,
+            avatar: Default::default(),
             skill_ids: vec![skill],
         };
         let mut step = Step::agent("Write", "Do it", "");
@@ -679,6 +690,7 @@ mod tests {
                 .unwrap();
             assert_eq!(output.status.code(), Some(expected), "{command}");
             assert_eq!(exit_code(dir.path(), 2), Some(expected));
+            assert!(output_file(dir.path(), 2).with_extension("log").exists());
             let shown = String::from_utf8_lossy(&output.stdout);
             assert!(
                 shown.contains(&format!("exited with code {expected}")),
@@ -721,6 +733,24 @@ mod tests {
             std::fs::read_to_string(tmp.path().join(".wise/.gitignore")).unwrap(),
             "*\n"
         );
+    }
+
+    #[test]
+    fn steps_pass_on_the_whole_result_and_say_when_the_prompt_copy_is_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes");
+        std::fs::create_dir(&notes).unwrap();
+        let mut context = ctx(dir.path(), &[], None);
+        context.notes = &notes;
+        context.previous = Some((0, "Plan", true));
+        context.index = 2;
+        let step = Step::agent("Implement", "Build it.", "");
+        let plan = notes_file(&notes, 0, "Plan");
+        std::fs::write(&plan, "every step").unwrap();
+        let whole = prompt(&step, &context);
+        assert!(whole.contains("write your complete result") && !whole.contains("Cut off"));
+        std::fs::write(&plan, "x".repeat(MAX_RESULT_CHARS + 1)).unwrap();
+        assert!(prompt(&step, &context).contains("Cut off here. Read the file above"));
     }
 
     #[test]

@@ -21,6 +21,7 @@ async fn main() {
         service_skills: vec![],
         mcp_servers: args.collect(),
         lean_context: false,
+        avatar: Default::default(),
         skill_ids: vec![],
     };
     let dir = std::env::temp_dir().join("wise-check-mcp");

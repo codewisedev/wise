@@ -1,8 +1,8 @@
 //! What a confirm step shows: the agent's result, the code changes (files on the left, a coloured
 //! diff on the right), or CodeRabbit's comments to choose from. Behavior is in `workflows.rs`.
 use super::{BOLD, Message, Tone, Wise, card_style, muted_text, outline, tone};
-use crate::workflows::{DiffState, DiffStatus, FindingsState, Gate, GateBody, Msg, SummaryState};
 use crate::ui::components::editor_style;
+use crate::workflows::{DiffState, DiffStatus, FindingsState, Gate, GateBody, Msg, SummaryState};
 use crate::workflows_view::node_style;
 use iced::{
     Color, Element, Font,
@@ -123,7 +123,8 @@ impl Wise {
                 .size(13)
                 .padding(10)
                 .height(Fill)
-                .style(editor_style).into()
+                .style(editor_style)
+                .into()
         };
         column![
             row![
@@ -219,9 +220,11 @@ fn file_button(index: usize, file: &FileDiff, selected: bool) -> Element<'_, Mes
         wise_domain::diff::FileStatus::Renamed => Tone::Active,
         wise_domain::diff::FileStatus::Modified => Tone::Warn,
     };
-    let mut names = column![text(name).size(13).font(BOLD)].spacing(1);
+    // A hash has no spaces to break at, so long names wrap inside the word.
+    let wraps = iced::widget::text::Wrapping::WordOrGlyph;
+    let mut names = column![text(name).size(13).font(BOLD).wrapping(wraps)].spacing(1);
     if !dir.is_empty() {
-        names = names.push(text(dir).size(11).style(muted_text));
+        names = names.push(text(dir).size(11).style(muted_text).wrapping(wraps));
     }
     button(
         row![
@@ -392,7 +395,8 @@ fn findings_panel(state: &FindingsState) -> Element<'_, Message> {
                 text_editor(edit)
                     .on_action(move |a| m(Msg::FindingEdit(i, a)))
                     .size(13)
-                    .padding(6).style(editor_style),
+                    .padding(6)
+                    .style(editor_style),
             );
         }
         list = list.push(

@@ -171,6 +171,31 @@ pub async fn list_mcp() -> Vec<McpServer> {
     all
 }
 
+/// The claude.ai connectors in `claude mcp list`, one `claude.ai NAME: URL - STATUS` per line.
+pub fn parse_connectors(listing: &str) -> Vec<McpServer> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let (name, rest) = line.strip_prefix("claude.ai ")?.split_once(": ")?;
+            let (url, status) = rest.split_once(" - ")?;
+            // Drop the CLI's mark and any error body: "✘ Failed to connect — HTTP 429: …".
+            let status = status.split(" \u{2014} ").next().unwrap_or(status);
+            let status = status.trim_start_matches(|c: char| !c.is_alphanumeric());
+            Some(McpServer {
+                provider: Provider::Claude,
+                name: name.to_owned(),
+                target: url.to_owned(),
+                enabled: true,
+                locked: Some(format!("claude.ai connector · {status}")),
+            })
+        })
+        .collect()
+}
+
+pub async fn list_connectors() -> Vec<McpServer> {
+    parse_connectors(&run("claude", &["mcp", "list"]).await.unwrap_or_default())
+}
+
 pub async fn list_plugins() -> Vec<Plugin> {
     parse_plugins(
         &run("claude", &["plugin", "list", "--json"])
@@ -247,7 +272,7 @@ pub async fn mcp_launch_args(
     }
     match agent.provider {
         Provider::Codex => {
-            let exe = agent.executable.as_str();
+            let exe = agent.program();
             let listing = run(exe, &["mcp", "list", "--json"])
                 .await
                 .map_err(|e| format!("Cannot apply this agent's MCP selection: {e}"))?;
@@ -385,6 +410,26 @@ pub async fn plugin_action(action: PluginAction, id: &str) -> Result<String, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_claude_ai_lines_become_connectors() {
+        let found = parse_connectors(
+            "Checking MCP server health…\n\nclaude.ai Gmail: https://g/mcp - ✔ Connected\n\
+             claude.ai Weather: https://w/mcp - ✘ Failed to connect — HTTP 429: {\"a\": 1}\n\
+             gitnexus: npx gitnexus - ✔ Connected\n",
+        );
+        let shown: Vec<_> = found
+            .iter()
+            .map(|s| (s.name.as_str(), s.locked.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Gmail", "claude.ai connector · Connected"),
+                ("Weather", "claude.ai connector · Failed to connect")
+            ]
+        );
+    }
 
     #[test]
     fn parses_codex_stdio_and_http_servers() {

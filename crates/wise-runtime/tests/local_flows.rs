@@ -72,6 +72,7 @@ async fn setup() -> (tempfile::TempDir, Engine, Uuid, Uuid) {
             project_id: project,
             title: "A task".into(),
             description: "Test fixture".into(),
+            remind_at: None,
             due_at: None,
             labels: vec![],
         })
@@ -218,6 +219,7 @@ async fn cancellation_remains_responsive_after_output_pipes_close() {
         service_skills: vec![],
         mcp_servers: vec![],
         lean_context: false,
+        avatar: Default::default(),
         skill_ids: vec![],
     };
     let agent_id = agent.id;
@@ -254,6 +256,7 @@ async fn missing_cli_fails_with_retained_worktree_and_no_false_success() {
         service_skills: vec![],
         mcp_servers: vec![],
         lean_context: false,
+        avatar: Default::default(),
         skill_ids: vec![],
     };
     let id = agent.id;
@@ -417,6 +420,7 @@ async fn cancellation_stops_a_child_tool_process() {
         service_skills: vec![],
         mcp_servers: vec![],
         lean_context: false,
+        avatar: Default::default(),
         skill_ids: vec![],
     };
     let agent_id = agent.id;
@@ -474,6 +478,7 @@ async fn acp_handshake_stream_and_explicit_permission_work_end_to_end() {
         service_skills: vec![],
         mcp_servers: vec![],
         lean_context: false,
+        avatar: Default::default(),
         skill_ids: vec![],
     };
     let agent_id = agent.id;
@@ -542,6 +547,7 @@ async fn malformed_acp_output_fails_instead_of_reporting_completion() {
         service_skills: vec![],
         mcp_servers: vec![],
         lean_context: false,
+        avatar: Default::default(),
         skill_ids: vec![],
     };
     let agent_id = agent.id;
@@ -580,6 +586,7 @@ async fn bare_project() -> (tempfile::TempDir, Engine, Uuid, Uuid, Uuid) {
             project_id: project,
             title: "Plan launch".into(),
             description: String::new(),
+            remind_at: None,
             due_at: None,
             labels: vec![],
         })
@@ -760,6 +767,7 @@ async fn agent_prompt_and_named_provider_skills_lead_the_run_prompt() {
         service_skills: vec!["tdd".into(), "code-review".into()],
         mcp_servers: vec![],
         lean_context: false,
+        avatar: Default::default(),
         skill_ids: vec![],
     };
     let agent_id = agent.id;
@@ -803,6 +811,7 @@ async fn two_runs_cannot_edit_the_same_plain_folder_at_once_and_other_folders_st
             project_id: project,
             title: "Second".into(),
             description: String::new(),
+            remind_at: None,
             due_at: None,
             labels: vec![],
         })
@@ -820,6 +829,7 @@ async fn two_runs_cannot_edit_the_same_plain_folder_at_once_and_other_folders_st
         service_skills: vec![],
         mcp_servers: vec![],
         lean_context: false,
+        avatar: Default::default(),
         skill_ids: vec![],
     };
     let slow_id = slow.id;
@@ -930,6 +940,7 @@ async fn a_terminal_run_gets_its_launch_and_ends_once_with_the_issue_in_review()
         service_skills: vec![],
         mcp_servers: vec![],
         lean_context: false,
+        avatar: Default::default(),
         skill_ids: vec![],
     };
     let agent_id = agent.id;
@@ -1024,6 +1035,7 @@ async fn quitting_interrupts_a_terminal_run_instead_of_hanging() {
         service_skills: vec![],
         mcp_servers: vec![],
         lean_context: false,
+        avatar: Default::default(),
         skill_ids: vec![],
     };
     let agent_id = agent.id;
@@ -1051,6 +1063,7 @@ async fn other_providers_cannot_open_in_a_terminal_and_leave_no_open_run() {
         service_skills: vec![],
         mcp_servers: vec![],
         lean_context: false,
+        avatar: Default::default(),
         skill_ids: vec![],
     };
     let agent_id = agent.id;
@@ -1080,6 +1093,7 @@ async fn a_terminal_run_always_gets_the_whole_issue_and_a_typed_prompt_is_added_
         service_skills: vec![],
         mcp_servers: vec![],
         lean_context: false,
+        avatar: Default::default(),
         skill_ids: vec![],
     };
     let agent_id = agent.id;
@@ -1119,6 +1133,7 @@ async fn a_finished_terminal_chat_can_be_reopened_once_in_its_own_folder() {
         service_skills: vec![],
         mcp_servers: vec![],
         lean_context: false,
+        avatar: Default::default(),
         skill_ids: vec![],
     };
     let agent_id = agent.id;
@@ -1220,6 +1235,7 @@ fn claude_agent() -> Agent {
         service_skills: vec![],
         mcp_servers: vec![],
         lean_context: false,
+        avatar: Default::default(),
         skill_ids: vec![],
     }
 }
@@ -1324,6 +1340,7 @@ async fn a_second_run_cannot_edit_a_plain_extra_folder_another_run_is_editing() 
             project_id: project,
             title: "Other".into(),
             description: String::new(),
+            remind_at: None,
             due_at: None,
             labels: vec![],
         })
@@ -1446,6 +1463,7 @@ async fn a_chat_cannot_be_reopened_onto_a_plain_extra_folder_another_run_now_hol
             project_id: project,
             title: "Other".into(),
             description: String::new(),
+            remind_at: None,
             due_at: None,
             labels: vec![],
         })

@@ -1,5 +1,5 @@
 //! SQLite persistence. The caller serializes access on a worker, never the UI thread.
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use std::path::{Path, PathBuf};
@@ -185,10 +185,12 @@ impl Store {
             labels: vec![],
             agent_id: None,
             due_at: None,
+            remind_at: None,
             created_at: Utc::now(),
             external,
             parent_id: None,
             resource_ids: vec![],
+            scheduled: false,
         })
     }
     /// Imports the user's remote tasks. New ones go to the end of the target project's Backlog; an
@@ -338,13 +340,42 @@ impl Store {
         Ok(events)
     }
     pub fn notice(&self, text: impl Into<String>) -> Result<()> {
+        self.notice_about(None, text)
+    }
+    fn notice_about(&self, issue_id: Option<Uuid>, text: impl Into<String>) -> Result<()> {
         let n = Notice {
+            issue_id,
             id: Uuid::new_v4(),
             text: text.into(),
             read: false,
             at: Utc::now(),
         };
         self.put("notice", n.id, &n)
+    }
+    /// Fires every reminder that has come due, once: each is cleared in the same transaction
+    /// that writes its notice. A finished task is cleared silently. Returns the notice texts.
+    pub fn fire_reminders(&self, now: DateTime<Utc>) -> Result<Vec<String>> {
+        let due: Vec<Issue> = self
+            .list::<Issue>("issue")?
+            .into_iter()
+            .filter(|i| i.remind_at.is_some_and(|at| at <= now))
+            .collect();
+        if due.is_empty() {
+            return Ok(vec![]);
+        }
+        let tx = self.conn.unchecked_transaction().map_err(db_error)?;
+        let mut fired = vec![];
+        for mut issue in due {
+            issue.remind_at = None;
+            self.put("issue", issue.id, &issue)?;
+            if issue.status != Status::Done {
+                let text = format!("Reminder: WISE-{} {}", issue.number, issue.title);
+                self.notice_about(Some(issue.id), text.clone())?;
+                fired.push(text);
+            }
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(fired)
     }
     pub fn recover(&self) -> Result<usize> {
         let mut count = 0;
@@ -435,6 +466,17 @@ impl Store {
                     resources: vec![],
                     created_at: Utc::now(),
                 };
+                self.put("project", project.id, &project)?;
+            }
+            Command::UpdateProject {
+                project_id,
+                name,
+                description,
+            } => {
+                nonempty(&name, "Project title")?;
+                let mut project: Project = self.get("project", project_id)?;
+                project.name = name.trim().into();
+                project.description = description.trim().into();
                 self.put("project", project.id, &project)?;
             }
             Command::MoveProject { project_id, up } => {
@@ -540,10 +582,12 @@ impl Store {
                 description,
                 labels,
                 due_at,
+                remind_at,
             } => {
                 let mut issue = self.new_issue(project_id, &title, description, None)?;
                 issue.labels = clean_labels(labels)?;
                 issue.due_at = due_at;
+                issue.remind_at = remind_at;
                 self.put("issue", issue.id, &issue)?;
             }
             Command::SaveBoard(mut board) => {
@@ -594,6 +638,11 @@ impl Store {
                 issue.parent_id = Some(parent_id);
                 self.put("issue", issue.id, &issue)?;
             }
+            Command::SetReminder { issue_id, at } => {
+                let mut issue: Issue = self.get("issue", issue_id)?;
+                issue.remind_at = at;
+                self.put("issue", issue.id, &issue)?;
+            }
             Command::SaveIssue(issue) => {
                 let old: Issue = self.get("issue", issue.id)?;
                 if old.project_id != issue.project_id || old.number != issue.number {
@@ -603,6 +652,8 @@ impl Store {
                 // meanwhile) keeps the stored parent instead of failing the save.
                 let mut issue = issue;
                 issue.parent_id = old.parent_id;
+                // Likewise, a stale copy must not re-arm a reminder that has already fired.
+                issue.remind_at = old.remind_at;
                 nonempty(&issue.title, "Issue title")?;
                 if let Some(id) = issue.agent_id {
                     let _: Agent = self.get("agent", id)?;
@@ -626,7 +677,9 @@ impl Store {
                     .iter()
                     .any(|r| r.agent_id == id && !r.state.terminal())
                 {
-                    return Err(Error("This agent has a run in progress. Stop it first.".into()));
+                    return Err(Error(
+                        "This agent has a run in progress. Stop it first.".into(),
+                    ));
                 }
                 // A schedule without its agent could only fail every time it fires.
                 for schedule in self.list::<Schedule>("schedule")? {
@@ -686,6 +739,34 @@ impl Store {
                     return Err(Error("Interval must be at least one minute".into()));
                 }
                 self.put("schedule", s.id, &s)?;
+            }
+            Command::CreateSchedule {
+                project_id,
+                title,
+                description,
+                agent_id,
+                interval_minutes,
+            } => {
+                let _: Agent = self.get("agent", agent_id)?;
+                if interval_minutes == 0 {
+                    return Err(Error("Interval must be at least one minute".into()));
+                }
+                let mut issue = self.new_issue(project_id, &title, description, None)?;
+                issue.agent_id = Some(agent_id);
+                issue.scheduled = true;
+                self.put("issue", issue.id, &issue)?;
+                let schedule = Schedule {
+                    id: Uuid::new_v4(),
+                    issue_id: issue.id,
+                    agent_id,
+                    interval_minutes,
+                    next_at: Utc::now() + chrono::Duration::minutes(i64::from(interval_minutes)),
+                    enabled: true,
+                    missed: 0,
+                    // A scheduled task runs in a private scratch folder.
+                    resource_id: None,
+                };
+                self.put("schedule", schedule.id, &schedule)?;
             }
             Command::ReadNotices => {
                 for mut n in self.list::<Notice>("notice")? {
@@ -814,6 +895,7 @@ mod tests {
                 title: "Persist me".into(),
                 description: "Body".into(),
                 due_at: None,
+                remind_at: None,
                 labels: vec![],
             })
             .unwrap();
@@ -824,6 +906,7 @@ mod tests {
                     title: "Bad".into(),
                     description: String::new(),
                     due_at: None,
+                    remind_at: None,
                     labels: vec![],
                 })
                 .is_err()
@@ -882,6 +965,7 @@ mod transaction_tests {
             title: "Task".into(),
             description: String::new(),
             due_at: None,
+            remind_at: None,
             labels: vec![],
         })
         .unwrap();
@@ -965,6 +1049,7 @@ mod transaction_tests {
                 title: "t".into(),
                 description: String::new(),
                 due_at: None,
+                remind_at: None,
                 labels: vec![],
             })
             .unwrap();
@@ -981,6 +1066,7 @@ mod transaction_tests {
                 service_skills: vec![],
                 mcp_servers: vec![],
                 lean_context: false,
+                avatar: Default::default(),
                 skill_ids: vec![],
             }))
             .unwrap();
@@ -1114,6 +1200,7 @@ mod transaction_tests {
                 title: title.into(),
                 description: String::new(),
                 due_at: None,
+                remind_at: None,
                 labels: vec![],
             })
             .unwrap();
@@ -1413,6 +1500,49 @@ mod transaction_tests {
     }
 
     #[test]
+    fn a_reminder_fires_once_and_a_stale_save_cannot_bring_it_back() {
+        let (_t, store, _p, board) = board_store();
+        store
+            .apply_sync(board, &[task("a", "First", "one")])
+            .unwrap();
+        let now = Utc::now();
+        let issue = store.snapshot().unwrap().issues.remove(0);
+        let at = Some(now);
+        store
+            .apply(Command::SetReminder {
+                issue_id: issue.id,
+                at,
+            })
+            .unwrap();
+        let stale = store.snapshot().unwrap().issues.remove(0);
+        let early = now - chrono::Duration::seconds(1);
+        assert!(store.fire_reminders(early).unwrap().is_empty());
+        // Long after it was due, as after a restart: still exactly once.
+        let late = now + chrono::Duration::days(2);
+        assert_eq!(
+            store.fire_reminders(late).unwrap(),
+            ["Reminder: WISE-1 First"]
+        );
+        assert!(store.fire_reminders(late).unwrap().is_empty());
+        store.apply(Command::SaveIssue(stale)).unwrap();
+        let saved = store.snapshot().unwrap();
+        assert_eq!(saved.issues[0].remind_at, None);
+        assert_eq!(saved.notices[0].issue_id, Some(issue.id));
+
+        let mut done = saved.issues[0].clone();
+        done.status = Status::Done;
+        store.apply(Command::SaveIssue(done)).unwrap();
+        store
+            .apply(Command::SetReminder {
+                issue_id: issue.id,
+                at,
+            })
+            .unwrap();
+        assert!(store.fire_reminders(late).unwrap().is_empty());
+        assert_eq!(store.snapshot().unwrap().issues[0].remind_at, None);
+    }
+
+    #[test]
     fn a_local_edit_survives_until_the_remote_text_changes() {
         let (_t, store, _p, board) = board_store();
         store
@@ -1555,6 +1685,7 @@ mod transaction_tests {
                 title: "T".into(),
                 description: String::new(),
                 labels,
+                remind_at: None,
                 due_at: Some(due),
             })
         };
@@ -1585,6 +1716,7 @@ mod transaction_tests {
                     title: "t".into(),
                     description: String::new(),
                     due_at: None,
+                    remind_at: None,
                     labels: vec![],
                 })
                 .unwrap();
@@ -1603,6 +1735,7 @@ mod transaction_tests {
                 service_skills: vec![],
                 mcp_servers: vec![],
                 lean_context: false,
+                avatar: Default::default(),
                 skill_ids: vec![],
             }))
             .unwrap();
@@ -1618,10 +1751,45 @@ mod transaction_tests {
                 resource_id: None,
             }))
             .unwrap();
+        let project_id = store.snapshot().unwrap().projects[0].id;
+        store
+            .apply(Command::CreateSchedule {
+                project_id,
+                title: "Nightly".into(),
+                description: "Check".into(),
+                agent_id: agent,
+                interval_minutes: 60,
+            })
+            .unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let task = snapshot.issues.iter().find(|i| i.title == "Nightly").unwrap();
+        assert!(task.scheduled, "it stays off the board");
+        assert!(snapshot.schedules.iter().any(|s| s.issue_id == task.id));
         store.apply(Command::DeleteAgent(agent)).unwrap();
         let snapshot = store.snapshot().unwrap();
         assert!(snapshot.agents.is_empty() && snapshot.schedules.is_empty());
-        assert!(store.apply(Command::DeleteAgent(agent)).is_err(), "already gone");
+        assert!(
+            store.apply(Command::DeleteAgent(agent)).is_err(),
+            "already gone"
+        );
+    }
+
+    #[test]
+    fn a_project_can_be_renamed_but_not_left_without_a_title() {
+        let (_t, store, project_id, _) = board_store();
+        let update = |name: &str| Command::UpdateProject {
+            project_id,
+            name: name.into(),
+            description: " New ".into(),
+        };
+        assert!(store.apply(update("  ")).is_err());
+        store.apply(update(" Renamed ")).unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let project = snapshot.projects.iter().find(|p| p.id == project_id).unwrap();
+        assert_eq!(
+            (project.name.as_str(), project.description.as_str()),
+            ("Renamed", "New")
+        );
     }
 
     #[test]
@@ -1776,6 +1944,7 @@ mod transaction_tests {
                 description: String::new(),
                 labels: vec![],
                 due_at: None,
+                remind_at: None,
             })
             .unwrap();
         let parent = store.snapshot().unwrap().issues[0].id;
@@ -1834,6 +2003,7 @@ mod transaction_tests {
                 description: String::new(),
                 labels: vec![],
                 due_at: None,
+                remind_at: None,
             })
             .unwrap();
         let mut json = serde_json::to_value(&store.snapshot().unwrap().issues[0]).unwrap();
