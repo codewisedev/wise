@@ -275,6 +275,13 @@ pub struct State {
 }
 
 impl State {
+    /// The record of the workflow that is running now.
+    pub fn live_record(&self) -> Option<&WorkflowRun> {
+        self.run
+            .as_ref()
+            .map(|r| &r.record)
+            .filter(|r| r.state == WorkflowRunState::Running)
+    }
     /// A workflow that is still running: closing the window must not end it.
     pub fn has_live_run(&self) -> bool {
         self.run

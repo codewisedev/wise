@@ -2,7 +2,7 @@ mod agents;
 mod board;
 mod diff;
 mod dock;
-mod inbox;
+pub(crate) mod inbox;
 mod issue_list;
 pub(crate) mod issues;
 mod mcp;

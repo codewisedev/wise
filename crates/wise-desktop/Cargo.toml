@@ -21,6 +21,8 @@ rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] 
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = "0.3"
+# Already in the build via iced; the desktop pet asks it where the pointer is.
+x11rb = { version = "0.13", default-features = false }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 tray-icon = {version="0.28",default-features=false}
