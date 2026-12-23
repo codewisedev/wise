@@ -743,20 +743,20 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let vault = dir.path();
-        let note = create(vault, "Saleadoo", "../Plan: v1").unwrap();
-        assert_eq!(note, vault.join("Saleadoo/-Plan- v1.md"));
+        let note = create(vault, "Shop", "../Plan: v1").unwrap();
+        assert_eq!(note, vault.join("Shop/-Plan- v1.md"));
         std::fs::write(&note, "kept").unwrap();
-        assert!(create(vault, "Saleadoo", "../Plan: v1").is_err());
+        assert!(create(vault, "Shop", "../Plan: v1").is_err());
         assert_eq!(std::fs::read_to_string(&note).unwrap(), "kept");
         create(vault, "", "Index").unwrap();
         std::fs::create_dir(vault.join(".obsidian")).unwrap();
         std::fs::write(vault.join(".obsidian/hidden.md"), "").unwrap();
 
         let found = library(vault);
-        assert_eq!(found.folders, ["Saleadoo"]);
+        assert_eq!(found.folders, ["Shop"]);
         let mut groups: Vec<&str> = found.notes.iter().map(|n| n.group.as_str()).collect();
         groups.sort_unstable();
-        assert_eq!(groups, ["", "Saleadoo"]);
+        assert_eq!(groups, ["", "Shop"]);
         assert_eq!(
             uri(Path::new("/v/a b&.md")),
             "obsidian://open?path=%2Fv%2Fa%20b%26.md"
