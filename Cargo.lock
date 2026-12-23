@@ -5272,7 +5272,7 @@ dependencies = [
 
 [[package]]
 name = "wise-desktop"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "iced",
@@ -5292,7 +5292,7 @@ dependencies = [
 
 [[package]]
 name = "wise-domain"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "serde",
@@ -5303,7 +5303,7 @@ dependencies = [
 
 [[package]]
 name = "wise-runtime"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "directories",
@@ -5322,7 +5322,7 @@ dependencies = [
 
 [[package]]
 name = "wise-storage"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "rusqlite",
